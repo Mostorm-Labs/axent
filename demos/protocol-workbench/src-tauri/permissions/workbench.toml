@@ -1,0 +1,4 @@
+[[permission]]
+identifier = "operate-workbench"
+description = "Connect to a host, run a Workbench operation, and disconnect."
+commands.allow = ["connect_host", "request", "disconnect_host"]

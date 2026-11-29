@@ -143,6 +143,11 @@ A standalone build can install both tools and their offline reference with
 The guide, pinned AXTP registries, release manifest and replayable mock session
 are under `share/axctl`. [CLI and wire guide](docs/dev/AXCTL_AGENT_GUIDE.md)
 
+For visual debugging, the Tauri desktop workbench lists devices and adapter
+bindings, shows method contracts, and lets you send a request and inspect the
+reply. It reuses the CLI's `axent::client` library and builds
+independently from the embedded library. [Run the workbench](demos/protocol-workbench/README.md)
+
 ### Try the read-only client
 
 With the default standalone build, run the following command. It looks for an

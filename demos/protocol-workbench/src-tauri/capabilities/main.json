@@ -1,0 +1,6 @@
+{
+  "identifier": "main",
+  "description": "Local Workbench window",
+  "windows": ["main"],
+  "permissions": ["operate-workbench"]
+}

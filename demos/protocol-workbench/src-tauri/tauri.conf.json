@@ -1,0 +1,38 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Axent Workbench",
+  "version": "0.1.0",
+  "identifier": "com.axent.workbench",
+  "build": {
+    "beforeDevCommand": "npm run prepare:native && npm run dev",
+    "devUrl": "http://127.0.0.1:1420",
+    "beforeBuildCommand": "npm run prepare:native && npm run build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [{
+      "label": "main",
+      "title": "Axent Workbench",
+      "width": 1200,
+      "height": 820,
+      "minWidth": 840,
+      "minHeight": 640,
+      "decorations": true
+    }],
+    "security": {
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self' ipc: http://ipc.localhost"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "macOS": { "minimumSystemVersion": "13.0", "signingIdentity": "-" },
+    "resources": {
+      "../node_modules/@fontsource-variable/inter/LICENSE": "licenses/inter.txt",
+      "../node_modules/@fontsource/ibm-plex-mono/LICENSE": "licenses/ibm-plex-mono.txt",
+      "../node_modules/lucide/LICENSE": "licenses/lucide.txt",
+      "../node_modules/@tauri-apps/api/LICENSE-MIT": "licenses/tauri-api-mit.txt"
+    },
+    "icon": ["icons/icon.png", "icons/icon.icns", "icons/icon.ico"],
+    "externalBin": ["binaries/axent-workbench-client", "binaries/axentd"]
+  }
+}

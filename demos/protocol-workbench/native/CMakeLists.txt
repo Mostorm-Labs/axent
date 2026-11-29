@@ -1,0 +1,33 @@
+cmake_minimum_required(VERSION 3.21)
+project(AxentWorkbenchClient LANGUAGES CXX)
+
+if(MSVC)
+    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+endif()
+set(AXENT_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../.." CACHE PATH "Axent source checkout")
+set(BUILD_TESTING OFF CACHE BOOL "" FORCE)
+set(AXENT_BUILD_TESTING OFF CACHE BOOL "" FORCE)
+set(AXENT_BUILD_AXCTL OFF CACHE BOOL "" FORCE)
+set(AXENT_BUILD_CLIENT ON CACHE BOOL "" FORCE)
+add_subdirectory("${AXENT_SOURCE_DIR}" axent EXCLUDE_FROM_ALL)
+
+find_package(Threads REQUIRED)
+add_executable(axent-workbench-client main.cpp)
+target_compile_features(axent-workbench-client PRIVATE cxx_std_17)
+if(MINGW)
+    target_link_options(axent-workbench-client PRIVATE -municode)
+endif()
+target_link_libraries(axent-workbench-client PRIVATE axent::client nlohmann_json::nlohmann_json Threads::Threads)
+
+option(WORKBENCH_NATIVE_TESTS "Test the standalone helper" OFF)
+if(WORKBENCH_NATIVE_TESTS)
+    enable_testing()
+    find_package(Python3 REQUIRED COMPONENTS Interpreter)
+    set(WORKBENCH_TEST_DAEMON "" CACHE FILEPATH "Separately built axentd for mock-device integration")
+    add_test(NAME workbench_helper_args COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/helper_test.py" $<TARGET_FILE:axent-workbench-client>)
+    if(WORKBENCH_TEST_DAEMON)
+        add_test(NAME workbench_helper_axentd COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/helper_test.py" $<TARGET_FILE:axent-workbench-client> "${WORKBENCH_TEST_DAEMON}")
+    endif()
+endif()
