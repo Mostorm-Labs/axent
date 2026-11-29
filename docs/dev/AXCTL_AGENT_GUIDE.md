@@ -1,6 +1,8 @@
 # axctl 调用手册
 
-**拟议契约，供随包发布。** 部署时记录安装包中 `axctl`、`axentd` 的版本、CLI 契约版本及 AXTP profile/registry 版本。自动化使用对应版本的本手册、schema 和示例，可在离线环境完成调用。发现版本不兼容时，先报告版本差异。
+**当前支持的调用。** 手动在一台上位机启动 `axentd --foreground --control axtp-ws`（默认 `127.0.0.1:6061`），再执行 `axctl --connect ws://127.0.0.1:6061 info endpoint/mock-primary --json`。省略 `--connect` 时读取相同的默认地址。成功时 stdout 输出 DeviceInfo 对象，失败时输出包含 `ok: false` 和 `error` 的 JSON。当前服务仅开放回环只读查询。
+
+**后续随包契约。** 以下服务发现、按需启动、设备与方法枚举、通用调用、远程授权及 JSONL 会话均为后续设计。部署时记录安装包中 `axctl`、`axentd` 的版本、CLI 契约版本及 AXTP profile/registry 版本。自动化使用对应版本的手册、schema 和示例，可在离线环境完成调用。
 
 ## 连接上位机
 

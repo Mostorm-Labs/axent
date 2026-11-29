@@ -261,9 +261,23 @@ if(TARGET axent::transport_websocket_ix)
     )
     axent_enable_warnings(axent_websocket_control)
 
-    add_executable(axentd apps/axentd/main.cpp)
-    target_link_libraries(axentd PRIVATE axent_websocket_control)
-    axent_enable_warnings(axentd)
+    add_subdirectory(apps/axentd)
+endif()
+
+set(axent_axctl_default OFF)
+if(PROJECT_IS_TOP_LEVEL AND AXENT_HAS_WEBSOCKET_TRANSPORT)
+    set(axent_axctl_default ON)
+endif()
+option(AXENT_BUILD_AXCTL "Build the AXTP device-control client CLI" ${axent_axctl_default})
+option(AXENT_BUILD_CLIENT "Build the AXTP device-control client library without requiring axctl" OFF)
+if(AXENT_BUILD_AXCTL OR AXENT_BUILD_CLIENT)
+    if(NOT AXENT_HAS_WEBSOCKET_TRANSPORT)
+        message(FATAL_ERROR "Building axent::client requires the Axent WebSocket transport dependency")
+    endif()
+    add_subdirectory(client)
+    if(AXENT_BUILD_AXCTL)
+        add_subdirectory(apps/axctl)
+    endif()
 endif()
 
 add_executable(axent src/cli/main.cpp)
@@ -277,6 +291,9 @@ if(AXENT_HAS_AXTP_DIRECT_CLI)
 endif()
 
 if(AXENT_BUILD_TESTING)
+    if(TARGET axentd)
+        add_subdirectory(tests/axentd)
+    endif()
     add_test(
         NAME axent_dependency_boundary
         COMMAND ${CMAKE_COMMAND}
@@ -337,7 +354,7 @@ if(AXENT_BUILD_TESTING)
     add_test(NAME manager_registry_test COMMAND manager_registry_test)
 
     add_executable(mock_adapter_test tests/mock_adapter_test.cpp)
-    target_link_libraries(mock_adapter_test PRIVATE axent::libaxent)
+    target_link_libraries(mock_adapter_test PRIVATE axent::libaxent axent::control_contract)
     axent_enable_warnings(mock_adapter_test)
     add_test(NAME mock_adapter_test COMMAND mock_adapter_test)
 

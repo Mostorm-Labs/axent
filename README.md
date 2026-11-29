@@ -19,10 +19,11 @@ Architecture guardrails:
 
 ## Client, daemon and embedded host
 
-The unified control design has two entry points into the device runtime.
+Axent has two entry points into the device runtime. The standalone client currently
+supports a synchronous, read-only `device.getInfo` call.
 
 ```text
-Planned client path
+Client path (NearSync integration planned)
   axctl / new NearSync → axent::client → AXTP over WebSocket → axentd
     → AxentHost → Broker → selected adapter → device SDK → device
 
@@ -31,13 +32,14 @@ Existing embedded path
     → AxentHost → Broker → selected adapter → device SDK → device
 ```
 
-- **`axent::client` (planned)** is the library shared by `axctl` and the new NearSync client.
-  It discovers or starts the local daemon on demand, or connects to an explicitly selected endpoint.
-  It sends requests and matches responses. The CLI owns command parsing and JSONL output.
+- **`axent::client`** connects to a `ws://` endpoint, performs the AXTP handshake and
+  matches replies on a reusable connection. `axctl` uses this library today. The
+  new NearSync client will use the same API. Automatic local startup and JSONL
+  sessions are future milestones.
 - **`axentd`** is the background process on the computer connected to the devices.
-  It runs an `AxentHost` and owns the handles for its callers. Today's daemon serves
-  the existing management WebSocket API. Wiring the AXTP WebSocket endpoint into the
-  daemon and implementing `axctl` and the client library are planned work.
+  It runs an `AxentHost` and owns the handles for its callers. It serves the
+  existing management WebSocket API by default. Select `--control axtp-ws` to
+  serve AXTP device information on loopback instead.
 - **`axent::libaxent`** provides the device-side runtime. `AxentHost` manages devices,
   sessions and leases. Its `Broker` uses the route manager to select an adapter and
   dispatch a request. The adapter calls the underlying SDK.
@@ -50,6 +52,30 @@ For wire examples, module boundaries and delivery milestones, see the
 [unified control design](docs/superpowers/specs/2026-11-29-unified-protocol-control-design.md),
 [implementation plan](docs/superpowers/plans/2026-11-29-axctl-device-control.md) and
 [axctl agent guide](docs/dev/AXCTL_AGENT_GUIDE.md).
+
+### Try the read-only client
+
+With the default standalone build, run the daemon in one terminal and the client
+in a second terminal. The built-in mock works without hardware.
+
+```sh
+build/axentd --foreground --control axtp-ws --bind 127.0.0.1 --port 6061
+```
+
+```sh
+build/axctl --connect ws://127.0.0.1:6061 info endpoint/mock-primary --json
+```
+
+The result contains `identity.deviceId` equal to `mock-device-001` and
+`product.model` equal to `MockCam`. Each CLI invocation opens a client
+connection. The daemon retains its selected device's control lease until it
+stops. The read-only mode requires a loopback listener. Authenticated network
+deployment, device listing and idle lease reclamation are planned separately.
+
+A C++ consumer can set `AXENT_BUILD_CLIENT=ON`, use `add_subdirectory` and link
+`axent::client` without building the CLI. Include `<axent/client/client.hpp>`,
+call `Client::connect`, then call `Client::device_info` serially for each target.
+See the [public client API](client/include/axent/client/client.hpp).
 
 ## New Axent Mainline
 

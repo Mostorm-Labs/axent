@@ -2,6 +2,7 @@
 #include <string>
 
 #include "axent/adapters/mock_adapter.hpp"
+#include "axent/control/control_contract.hpp"
 
 namespace {
 
@@ -25,7 +26,7 @@ int main()
     require(metadata.unavailable_reason.empty(), "adapter unavailable reason should be empty");
 
     const auto capabilities = adapter.capabilities();
-    require(capabilities.size() == 4, "mock capability count mismatch");
+    require(capabilities.size() == 5, "mock capability count mismatch");
     require(capabilities[0].name == "mock.identity", "identity capability name mismatch");
     require(capabilities[0].methods.size() == 1, "identity method count mismatch");
     require(capabilities[0].methods[0].name == "identity.get", "identity method name mismatch");
@@ -35,6 +36,8 @@ int main()
     require(capabilities[2].methods[0].async, "firmware method should be async");
     require(capabilities[2].methods[0].requires_confirmation, "firmware method should require confirmation");
     require(capabilities[3].methods[0].name == "stream.flowControl.get", "stream method name mismatch");
+    require(capabilities[4].name == "device.info" && capabilities[4].methods.at(0).name == "device.getInfo",
+            "mock must advertise the standard device information operation");
 
     const auto devices = adapter.discover();
     require(devices.size() == 1, "mock device count mismatch");
@@ -55,6 +58,13 @@ int main()
     require(identity.status == axent::ControlStatus::Ok, "identity.get should succeed");
     require(identity.body.at("serialNumber") == "MOCK001", "identity serial mismatch");
     require(identity.body.at("model") == "MockCam", "identity model mismatch");
+
+    const auto info = adapter.call("mock-device-001", "device.getInfo", nlohmann::json::object());
+    require(info.status == axent::ControlStatus::Ok, "standard device.getInfo failed");
+    require(axent::control::validate_payload("device.getInfo", axent::control::PayloadRole::Response, info.body),
+            "mock result must satisfy the AXTP DeviceInfo schema");
+    require(info.body.at("identity").at("deviceId") == "mock-device-001", "AXTP device identity mismatch");
+    require(info.body.at("product").at("model") == "MockCam", "AXTP product model mismatch");
 
     const auto flow_control = adapter.call("mock-device-001", "stream.flowControl.get", {});
     require(flow_control.status == axent::ControlStatus::Ok, "stream.flowControl.get should succeed");

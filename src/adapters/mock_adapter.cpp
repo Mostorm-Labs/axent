@@ -23,6 +23,7 @@ std::vector<Capability> MockAdapter::capabilities() const
          "",
          {{"stream.flowControl.get", RiskLevel::Safe, false, false}},
          {"stream.flowControl.changed"}},
+        {"device.info", "mock", true, "", {{"device.getInfo", RiskLevel::Safe, false, false}}, {}},
     };
 }
 
@@ -71,6 +72,14 @@ ControlOperationPtr MockAdapter::call_async(
     if (method == "device.info") {
         return make_completed_control_operation(
             {ControlStatus::Ok, to_json(discover().front())});
+    }
+    if (method == "device.getInfo") {
+        const auto device = discover().front();
+        return make_completed_control_operation(
+            {ControlStatus::Ok,
+             {{"identity", {{"deviceId", device.id}, {"serialNumber", device.identity.serial_number}}},
+              {"product", {{"brand", device.identity.vendor}, {"productType", "cameraDevice"},
+                           {"model", device.identity.model}}}}});
     }
     if (method == "stream.flowControl.get") {
         return make_completed_control_operation(

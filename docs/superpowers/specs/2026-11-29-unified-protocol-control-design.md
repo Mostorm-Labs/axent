@@ -4,7 +4,7 @@
 
 ## 源码目录与构建边界
 
-两个可执行程序各有应用目录，跨进程复用的客户端能力有自己的库目录。下图为实现布局；本次先落地已有的 `apps/axentd/main.cpp`，后续目录随第一份实际源码建立。
+两个可执行程序各有应用目录，跨产品复用的客户端能力有自己的库目录。下图为目标布局，其中 `apps/axentd/`、`apps/axctl/`、`client/` 已实现首条回环只读调用。其余能力的交付状态见[实现计划](../plans/2026-11-29-axctl-device-control.md)。
 
 ```text
 apps/
@@ -25,14 +25,14 @@ docs/dev/                    随版本发布的 CLI 手册与 JSONL schema 源�
 
 | 构建目标 | 允许的依赖与职责 |
 | --- | --- |
-| `axctl`（规划） | 私有链接 `axent::client`。CLI 负责解析命令、管理 JSONL 管道和呈现结果。 |
-| `axent::client`（规划） | 独立供 NearSync 链接。客户端头文件只暴露调用契约，AXTP runtime、出站 WS 和本机启动实现留在私有依赖中。客户端可在运行时启动已安装的 axentd，其链接依赖中没有 daemon、设备 SDK 或 libaxent。 |
+| `axctl` | 私有链接 `axent::client`。目前支持 `info` 的 JSON 输出，JSONL 管道计划在后续阶段交付。 |
+| `axent::client` | 可单独构建并供 NearSync 链接。客户端头文件只暴露调用契约，AXTP runtime、出站 WS 都是私有依赖。本机服务自动启动属于后续阶段。 |
 | `axentd` | 作为宿主向下依赖 `axent::libaxent`，保留现有管理 WS。新增 AXTP 模式组合已有 `axent::axtp_control_endpoint` 和选定的适配器。daemon 专属的空闲回收策略、服务状态与参数留在应用目录。 |
 | `axent::libaxent` | 继续提供 NearCast 进程内 Host。库的源码列表、公开头文件、传递链接与启动路径独立于两个应用及客户端库。 |
 
 **已有代码的归属。** `src/cli/options.cpp` 已经编进 libaxent，因此新 CLI 或 daemon 的专属选项写在各自的应用目录。`src/cli/main.cpp`、`src/cli/axtpctl_main.cpp`、`src/tooling/` 继续承载已有命令。同一协议的每项设备方法只在对应的适配器实现一次，daemon 和嵌入式 Host 按需装配同一实现。现有 AXDP/TEA 骨架若需保留，则保持不可用状态或委托给该实现。每个 Host 对同一个协议绑定只注册一个可执行后端。设备路由与进程内租约复用 libaxent 的逻辑，daemon 仅增加进程寿命和热会话保留策略。确需扩展通用的 Host 或 Adapter 契约时，单独说明嵌入式需求及兼容性，并在该变更中验证现有调用方。
 
-**CMake 与发布。** 新模块在各自目录的 `CMakeLists.txt` 中显式列举源码和依赖，根构建通过 `add_subdirectory` 选择模块。当前单文件 daemon 保留原目标定义，拆出多文件时继续保持同一目标名和二进制输出目录。新增 `AXENT_BUILD_AXCTL` 开关计划在独立构建时默认开启、作为子项目时默认关闭。NearSync 可单独选择客户端库。既有 `axentd` 和 `axtpctl` 沿用各自的构建条件，NearCast 的脚本工具包继续按原目标取 `axtpctl` 产物。应用手册、schema 和平台服务模板由对应的工具或服务安装组件发布。
+**CMake 与发布。** 各模块在自己的 `CMakeLists.txt` 中列举源码和依赖，根构建通过 `add_subdirectory` 选择模块。`AXENT_BUILD_AXCTL` 在具备 WebSocket 依赖的独立构建中默认开启，作为子项目时默认关闭。NearSync 可使用 `AXENT_BUILD_CLIENT=ON` 单独选择客户端库。既有 `axentd` 和 `axtpctl` 沿用各自的构建条件，NearCast 的脚本工具包继续按原目标取 `axtpctl` 产物。工具发行包的手册、schema 和平台服务模板在后续发布阶段组装。
 
 ## 上位机部署与调用路径
 
