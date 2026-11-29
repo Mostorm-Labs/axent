@@ -29,7 +29,7 @@ int main() {
                 return d.id;
         return std::string{};
     };
-    check(devices.size() == 2 && bus.opens.empty() && reg.methods.size() == 5,
+    check(devices.size() == 2 && bus.opens.empty() && reg.methods.size() == 6,
           "discover two unopened SDK bindings");
     auto info_method = std::find_if(reg.methods.begin(), reg.methods.end(),
         [](const auto& method) { return method.name == "device.getInfo"; });
@@ -45,6 +45,36 @@ int main() {
               info_method->completion == standard->completion && info_method->contract == standard->contract,
           "AXTP and AXDP standard identity must have identical external routing contracts");
     auto empty = nlohmann::json::object();
+    auto exchange = std::find_if(reg.methods.begin(), reg.methods.end(),
+        [](const auto& method) { return method.name == "axdp.exchange"; });
+    check(exchange != reg.methods.end() && exchange->contract->effect == MethodEffect::Write,
+          "opaque exchange must require write access");
+    for (const auto& invalid : std::vector<nlohmann::json>{
+            {{"command", -1}, {"payloadHex", ""}}, {{"command", 65536}, {"payloadHex", ""}},
+            {{"command", 1}, {"payloadHex", "xz"}}, {{"command", 1}, {"payloadHex", "a"}},
+            {{"command", 1}, {"payloadHex", ""}, {"api", "other"}}, {{"api", "x"}, {"args", 42}}}) {
+        check(!exchange->contract->validate_request(invalid), "reject malformed exchange");
+    }
+    auto raw = reg.adapter->call_async(id("beta"), "axdp.exchange",
+        {{"command", 0x112}, {"payloadHex", "01fE"}, {"destination", 7}});
+    auto command = bus.request("beta", 0x112, {1, 0xfe}, 5);
+    check(word(command, 4) == 7, "preserve the requested device address");
+    auto corrupt = command;
+    corrupt[12] = 1;  // fixture CRC now covers a nonzero CRC field.
+    bus.reply("beta", corrupt, {0xfa}, 5);
+    bus.reply("beta", command, {0x0b, 0xfc}, 5);
+    auto raw_result = raw->wait();
+    check(raw_result.status == ControlStatus::Ok && raw_result.body.at("command") == 0x192 &&
+              raw_result.body.at("payloadHex") == "0bfc",
+          "exchange accepts only the matching reply with valid CRC");
+    auto large = reg.adapter->call_async(id("beta"), "axdp.exchange",
+        {{"command", 0x120}, {"payloadHex", std::string(150, 'a')}});
+    auto fragments = bus.request("beta", 0x120, Bytes(75, 0xaa), 5);
+    bus.reply("beta", fragments, Bytes(80, 0xbb), 5);
+    auto large_result = large->wait();
+    check(large_result.status == ControlStatus::Ok &&
+              large_result.body.at("payloadHex") == std::string(160, 'b'),
+          "long request and reply preserve bytes across multiple HID reports");
     auto a = reg.adapter->call_async(id("alpha"), "axdp.getPromptToneVolume", empty);
     auto b = reg.adapter->call_async(id("beta"), "axdp.getPromptToneVolume", empty);
     auto ar = bus.request("alpha", 0x217, {}, 0);
@@ -118,6 +148,10 @@ int main() {
     check(repeated.status != ControlStatus::Ok && repeated.body.at("delivery") == "not_sent" &&
               bus.writes["beta"].empty(),
           "late ACK cannot confirm a new write after lease reopen");
+    auto alias = reg.adapter->call(id("beta"), "axdp.exchange",
+        {{"command", 0x216}, {"payloadHex", "0000002a"}});
+    check(alias.status == ControlStatus::Busy && alias.body.at("delivery") == "not_sent",
+          "raw request cannot evade the unconfirmed wire command fence");
     bus.reply("beta", delayed, {0, 0, 0, 0}, 5);
     auto independent = reg.adapter->call_async(id("beta"), "axdp.getPromptToneVolume", empty);
     auto next_read = bus.request("beta", 0x217, {}, 5);

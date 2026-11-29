@@ -41,12 +41,16 @@ struct Bus {
     std::map<std::string, std::deque<Bytes>> writes, replies;
     Bytes request(const std::string& path, int opcode, Bytes payload, int report_id) {
         std::unique_lock<std::mutex> lock(mutex);
-        check(cv.wait_for(lock, 2s, [&] { return !writes[path].empty(); }), "SDK did not send a report");
-        auto data = writes[path].front();
-        writes[path].pop_front();
-        check(data.front() == report_id, "Alpha/Beta report ID mismatch");
-        data.erase(data.begin());
-        check(word(data, 8) == unsigned(opcode) && word(data, 10) == payload.size(), "SDK opcode/length");
+        Bytes data;
+        do {
+            check(cv.wait_for(lock, 2s, [&] { return !writes[path].empty(); }), "SDK did not send a report");
+            auto report = std::move(writes[path].front());
+            writes[path].pop_front();
+            check(report.size() > 1 && report.front() == report_id, "Alpha/Beta report ID mismatch");
+            data.insert(data.end(), report.begin() + 1, report.end());
+            if (data.size() >= 14)
+                check(word(data, 8) == unsigned(opcode) && word(data, 10) == payload.size(), "SDK opcode/length");
+        } while (data.size() < 14 + payload.size());
         data.resize(14 + payload.size());
         check(std::equal(payload.begin(), payload.end(), data.begin() + 14), "SDK encoded payload");
         auto saved = word(data, 12);

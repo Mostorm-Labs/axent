@@ -25,6 +25,26 @@ npm run tauri -- dev
 
 同一设备绑定多个适配器时，可以使用自动选路，或在右上角指定某个适配器并查看该路由的方法。遇到 `ambiguous_route` 时按返回的候选项选择适配器。调用记录只保存在当前窗口内，最多保留最近 100 条。写操作在发送前要求确认。发送后若回报 `delivery: unknown`，可先查询设备状态，工作台不会自动重发。
 
+## 按 SDK 签名调试 AXDP
+
+点击 **AXDP 接口目录** 即可离线搜索当前 SDK 的 164 个操作签名、205 个协议命令符号和 125 个回调。操作页保留重载、参数名称与类型、两个设备族的实现情况、命令码和源码位置。例如 `DeviceAccessor.startAudioRecord(uint16_t)` 的参数是时长，而 `DeviceAccessorEx.startAudioRecord(uint32_t)` 接收麦克风掩码。命令码页支持按十六进制搜索，显示协议族并链接相关 API。64 个枚举符号没有直接对应的公开输入签名。回调页列出签名和 SDK 中实际调用该回调的位置。
+
+1. 在左侧选中有 AXDP 绑定的设备。要通过通用入口发送请求，请连接已启用写权限的调试 Host，启动示例见下节。只有 MockCam 或使用旧 Host 时也可以查阅完整目录。
+2. 打开接口目录，选中目标签名。枚举从列表选择，文本按 UTF-8 计算长度，二进制参数填十六进制字节对，`uint64_t` 填十进制字符串。长度形参随对应缓冲区自动计算。“填入示例”可以预览该签名的请求。
+3. 点击 **载入请求编辑器**，核对目标、参数和超时后点击 **发送请求** 并确认。每个签名都走 `adapter=axdp` 的同一个 `axdp.exchange`。当前 Host 的 SDK 选择 Alpha 或 Beta 实现并组帧，成功的交换返回响应命令码和原始载荷 `payloadHex`。设备业务状态应按相应命令的响应布局解读。
+
+目录中 Alpha 有 140 个签名、Beta 有 141 个签名可以编码为一次请求。设备是否支持具体命令以其响应为准。句柄工厂、升级与文件传输、SDK 桩函数等保留在目录中并标明限制。音频和进度类回调可查阅签名，工作台的响应区显示本次请求的回包。
+
+接口来源与编码可用以下方式复核。目录由固定版本的 SDK 公开头文件和具体实现生成。模拟测试将每条可编码签名的表单示例通过 AXTP、Broker 和实际 AXDP 适配器送到模拟 HID 设备，逐字节对照直接调用公开 SDK 得到的完整帧，再核对回包。对于其他签名，检查没有下发设备写入。
+
+```sh
+# 在仓库根目录，build 为启用了测试、AXDP 和 client 的 CMake 构建目录
+python3 adapters/axdp/generate_sdk_api.py --check
+node demos/protocol-workbench/scripts/audit-axdp-callbacks.mjs --check
+cmake --build build --target axentd_axdp_api_matrix
+ctest --test-dir build -R axentd_axdp_api_matrix --output-on-failure
+```
+
 ## 调试真实设备
 
 AXTP HID 由 Host 发现。启用 AXDP USB 时，在部署 TOML 的 `[discovery.axdp]` 中，将 `devices_csv` 指向部署使用的 VID/PID 名单。路径相对于 TOML 文件。按需启动时可将 `AXENT_DISCOVERY_CONFIG` 设为配置的绝对路径。已有 Host 使用其启动配置。扫描完成后点击设备列表右侧的刷新按钮即可更新目录。[设备发现、路由和权限配置](../../docs/dev/AXCTL_AGENT_GUIDE.md)

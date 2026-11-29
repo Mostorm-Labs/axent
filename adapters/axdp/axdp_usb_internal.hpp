@@ -8,7 +8,7 @@
 
 namespace axent::axdp {
 
-enum class Method { GetDeviceInfo, GetPromptVolume, SetPromptVolume, GetHumanDetectionBlind, SetHumanDetectionBlind };
+enum class Method { GetDeviceInfo, GetPromptVolume, SetPromptVolume, GetHumanDetectionBlind, SetHumanDetectionBlind, Exchange };
 struct SdkReply {
     bool ok;
     std::int32_t value;

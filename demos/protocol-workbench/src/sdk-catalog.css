@@ -1,0 +1,60 @@
+.sdk-nav {display:inline-flex; align-items:center; gap:.45rem; padding:5px 8px; color:#d0e1d6; border-radius:5px; font-size:13px; white-space:nowrap}
+.sdk-nav:hover {background:#294536; color:#fff}
+.sdk-nav svg {color:#9ce0b7; width:16px}
+dialog.sdk-dialog {width:980px; max-width:calc(100vw - 44px); height:min(760px,88vh); max-height:calc(100vh - 40px); padding:0; overflow:hidden}
+.sdk-dialog[open] {display:grid; grid-template-rows:auto minmax(0,1fr) auto}
+.sdk-head,.sdk-foot {display:flex; align-items:center; justify-content:space-between; gap:14px; padding:15px 22px}
+.sdk-head {border-bottom:1px solid var(--line)}
+.sdk-head h2 {font-size:20px; line-height:1.25; margin:1px 0 0}
+.sdk-eyebrow {font:10px/1.4 var(--mono); letter-spacing:.09em; color:var(--green)}
+.sdk-body {display:grid; min-height:0; grid-template-columns:minmax(205px,30%) minmax(0,1fr)}
+.sdk-nav-pane {display:flex; flex-direction:column; gap:9px; border-right:1px solid var(--line); padding:12px 10px 0; background:var(--canvas); min-height:0}
+.sdk-switch {display:flex; padding:3px; border-radius:6px; background:#e5ebe7}
+.sdk-switch button {flex:1; font-size:12px; border-radius:4px; padding:5px}
+.sdk-switch [aria-pressed=true] {background:white; color:var(--green); font-weight:650; box-shadow:0 1px 2px #162b2515}
+.sdk-search input,.sdk-list-meta select,.sdk-param input,.sdk-param select,.sdk-param textarea {width:100%; padding:6px 8px; border:1px solid var(--line); background:var(--surface); color:var(--ink); border-radius:5px}
+.sdk-search input {font-size:12px}
+.sdk-list-meta {display:flex; align-items:center; justify-content:space-between; gap:4px; color:var(--muted); font:11px var(--mono)}
+.sdk-list-meta select {width:auto; max-width:140px; font-size:11px; line-height:1.3}
+#sdk-entries {overflow:auto; scrollbar-width:thin; min-height:0; padding-bottom:8px}
+#sdk-entries button {display:block; border:1px solid transparent; border-radius:5px; padding:7px 9px; width:100%; text-align:left}
+#sdk-entries button:hover {background:#e9efeb}
+#sdk-entries [aria-pressed=true] {background:#e0f1e5; border-color:#b7d8c4}
+#sdk-entries code {display:block; overflow-wrap:anywhere; font-size:12px}
+#sdk-entries small,.sdk-signature small {color:var(--muted); font:10px/1.4 var(--mono)}
+#sdk-detail {overflow:auto; padding:18px 22px; min-width:0}
+.sdk-signature h3 {font:600 clamp(17px,1.6vw,21px)/1.4 var(--mono); margin:4px 0 8px; overflow-wrap:anywhere}
+.sdk-signature pre {white-space:pre-wrap; overflow-wrap:anywhere; color:#c7ead7; background:#182e26; font:12px/1.55 var(--mono); padding:12px; border-radius:6px}
+.sdk-families {display:grid; grid-template-columns:1fr 1fr; gap:8px; margin:14px 0}
+.sdk-families section {padding:8px 10px; background:#f7f8f7; border:1px solid var(--line); border-radius:5px}
+.sdk-families h4 {margin:0; display:flex; gap:7px; align-items:baseline; font-size:12px}
+.sdk-families small {font-weight:500; color:var(--muted); font-size:10px}
+.sdk-families .sdk-available {background:#eef7f1; border-color:#cee0d3}
+.sdk-available small {color:var(--green)}
+.sdk-families p,.sdk-note,.sdk-empty {font-size:12px; line-height:1.55; color:var(--muted); overflow-wrap:anywhere}
+.sdk-families p {margin:4px 0 0}
+.sdk-note {margin:12px 0}
+.sdk-command {display:block; overflow-wrap:anywhere; font-size:10px; margin-top:5px; color:var(--green)}
+.sdk-params-head {display:flex; align-items:baseline; justify-content:space-between; gap:8px}
+.sdk-heading {font-size:13px; margin:14px 0 6px}
+.sdk-api-link {display:block; max-width:100%; text-align:left; overflow-wrap:anywhere; font:12px/1.6 var(--mono)}
+.sdk-fields {display:grid; gap:10px; padding:0 0 12px}
+.sdk-param {display:grid; grid-template-columns:minmax(108px,32%) minmax(0,1fr); column-gap:8px; align-items:center}
+.sdk-param label {font-size:12px; overflow-wrap:anywhere}
+.sdk-param label small {display:block; color:var(--muted); font:10px/1.4 var(--mono)}
+.sdk-param input,.sdk-param select,.sdk-param textarea,.sdk-param output {font:12px/1.4 var(--mono)}
+.sdk-param textarea {resize:vertical; min-height:40px}
+.sdk-param p {grid-column:2; color:var(--muted); font-size:11px; margin-top:3px}
+.sdk-sources code {display:block; font-size:11px; overflow-wrap:anywhere; margin:5px 0}
+.sdk-foot {border-top:1px solid var(--line); background:#f7faf8; padding-block:11px; min-height:57px}
+.sdk-foot strong {color:var(--green); font-size:12px; overflow-wrap:anywhere}
+.sdk-foot p {font-size:11px; color:var(--muted); margin:2px 0 0}
+.sdk-foot .primary-button {flex:none}
+@media(max-width:640px) {
+  .sdk-body {grid-template-columns: minmax(125px,34%) minmax(0,1fr)}
+  .sdk-head,.sdk-foot,#sdk-detail {padding:10px}
+  .sdk-families,.sdk-param {grid-template-columns:1fr}
+  .sdk-param p {grid-column:1}
+  .sdk-list-meta {flex-wrap:wrap}
+  .sdk-nav {gap:3px; padding-inline:3px}
+}

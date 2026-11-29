@@ -1,11 +1,14 @@
 import { invoke } from '@tauri-apps/api/core';
 import { createWorkbench } from './model.js';
 import { createView } from './view.js';
+import catalog from '../../../adapters/axdp/api_catalog.json';
+import callbacks from './axdp-callbacks.json';
 import './style.css';
+import './sdk-catalog.css';
 
 let view;
-const app = createWorkbench(invoke, part => view?.render(part));
-view = createView(document.getElementById('app'), app);
+const app = createWorkbench(invoke, part => view?.render(part), catalog.apis);
+view = createView(document.getElementById('app'), app, {...catalog, callbacks});
 void app.connect();
 function checkVisibleHost() {
   if (!document.hidden) void app.checkConnection();

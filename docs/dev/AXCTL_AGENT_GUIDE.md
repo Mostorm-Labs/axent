@@ -80,6 +80,16 @@ axctl call endpoint/room-a axdp.getPromptToneVolume --json
 
 启用写入的测试 Host 可以用 `axctl call endpoint/room-a axdp.setPromptToneVolume --params-file volume.json --json` 设置提示音量。参数文件形如 `{"volume":20}`。写入成功需收到 SDK 确认，实际值可以再读回。AXDP 协议的回复没有独立调用 ID。已发送的操作丢失回包后，该连接上的同一操作码会被阻止再次发送，即使空闲句柄已经重开。观察到设备拔出、重新接入后才开始新一代连接；其它操作码和其它设备仍可调用。已收到的 SDK 错误、SDK 等候期满及客户端先达到端到端期限是不同的状态。SDK 的默认响应等待上限为 2000 毫秒，且受本次调用剩余期限约束。遇到 `delivery: "unknown"` 时先核实设备状态。
 
+### 调用 AXDP SDK 目录
+
+原生 AXDP USB 适配器登记一个通用方法 `axdp.exchange`。先用 `axctl describe axdp.exchange --target <endpoint> --adapter axdp --json` 检查当前 Host 的权限。该方法涵盖读写两类设备命令，需要显式启用 `--allow-device-writes`。请求参数可直接从工作台的 **AXDP 接口目录 → 请求预览** 复制。
+
+```json
+{"api":"DeviceAccessor.setPromptToneVolume(int32_t)","args":{"volume":20}}
+```
+
+将参数保存为 `params.json` 后，调用 `axctl call <endpoint> axdp.exchange --adapter axdp --params-file params.json --json`。完整签名用于区分重载。`args` 使用 SDK 的参数名，配对的长度由调用端绑定按字节数计算；超过 JavaScript 整数精度的参数使用目录指定的十进制字符串表示。另可传 `{"command":535,"payloadHex":""}` 直接读取提示音量，或用 `destination` 指定 AXDP 设备地址。通用交换的结果包含响应操作码 `command` 和匹配且通过校验的原始 `payloadHex`。回包的业务状态由对应的设备协议定义。未知交付结果禁止自动重发。[完整接口目录及核对说明](../../demos/protocol-workbench/README.md)
+
 ## 找到设备和可调用的方法
 
 以下命令中的 `<endpoint>` 替换为当前设备清单里的目标 Endpoint，`<method>` 替换为目标绑定适配器公布的方法全名。

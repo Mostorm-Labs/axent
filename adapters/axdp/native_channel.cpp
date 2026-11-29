@@ -1,5 +1,6 @@
 #include "native_channel.hpp"
 #include "sdk_codec.hpp"
+#include "exchange.hpp"
 #include "axent/core/control_operation_source.hpp"
 #include <algorithm>
 #include <condition_variable>
@@ -9,7 +10,6 @@ namespace {
 using Clock = std::chrono::steady_clock;
 using Descriptor = transport::HidDeviceInfo;
 constexpr std::size_t header_size = 14;
-constexpr std::size_t max_payload = 16384;
 unsigned word(const Packet& p, std::size_t offset) { return (unsigned(p[offset]) << 8) | p[offset + 1]; }
 
 ControlResult failure(const char* reason, bool attempted = false,
@@ -21,7 +21,9 @@ struct Request {
     Method method;
     std::optional<std::int32_t> value;
     Clock::time_point deadline;
+    nlohmann::json params;
     ControlOperationSource source;
+    std::uint16_t wire_command = 0;
 };
 struct Lane {
     Lane(Descriptor descriptor, HidFactory factory, std::shared_ptr<AttachmentFence> guard)
@@ -42,7 +44,6 @@ struct Lane {
     bool open() {
         if (hid)
             return true;
-        codec = make_codec(device);
         auto candidate = make_hid();
         transport::HidTransportOptions opts;
         opts.devicePath = device.path;
@@ -81,25 +82,30 @@ struct Lane {
         return failure("AXDP SDK callback deadline expired", true, ControlStatus::NotSupported);
     }
     ControlResult exchange(Request& req, bool& attempted) {
-        {
-            std::lock_guard<std::mutex> lock(fence->mutex);
-            if (fence->unconfirmed.count(req.method))
-                return failure("prior AXDP reply is unconfirmed on this attachment", false,
-                               ControlStatus::Busy);
-        }
         if (expired(req))
             return failure("AXDP request expired before transmission");
-        if (!open())
-            return failure("selected AXDP HID interface or report descriptor unavailable");
-        req.deadline = std::min(req.deadline, Clock::now() + codec->response_timeout());
+        if (!codec) codec = make_codec(device);
         Packet request;
         try {
-            request = codec->encode(req.method, req.value);
+            request = codec->encode(req.method, req.value, req.params);
+        } catch (const std::invalid_argument&) {
+            return failure("invalid AXDP SDK arguments", false, ControlStatus::InvalidArgument);
         } catch (const std::exception&) {
             return failure("AXDP SDK request encoding failed", false, ControlStatus::NotSupported);
         }
-        if (request.size() < header_size)
-            return failure("AXDP SDK could not encode request", false, ControlStatus::NotSupported);
+        if (request.size() < header_size || request.size() > header_size + max_payload_bytes ||
+            request.size() != header_size + word(request, 10))
+            return failure("AXDP SDK could not encode one request", false, ControlStatus::NotSupported);
+        req.wire_command = static_cast<std::uint16_t>(word(request, 8));
+        {
+            std::lock_guard<std::mutex> lock(fence->mutex);
+            if (fence->unconfirmed.count(req.wire_command))
+                return failure("prior AXDP reply is unconfirmed on this attachment", false,
+                               ControlStatus::Busy);
+        }
+        if (!open())
+            return failure("selected AXDP HID interface or report descriptor unavailable");
+        req.deadline = std::min(req.deadline, Clock::now() + codec->response_timeout());
         Packet report(lengths.outputReportSize);
         report.front() = static_cast<std::uint8_t>(codec->report_id());
         for (std::size_t pos = 0; pos < request.size();) {
@@ -118,7 +124,7 @@ struct Lane {
         Packet frame;
         // The native backend may need one byte of headroom to prepend ID 0.
         report.resize(lengths.inputReportSize + 1);
-        const auto reply_code = word(request, 8) + 0x80;
+        const auto reply_code = static_cast<std::uint16_t>(req.wire_command + 0x80);
         while (!expired(req)) {
             const auto read = hid->readReport(report.data(), report.size(), 10);
             if (!read || *read > report.size()) {
@@ -133,7 +139,7 @@ struct Lane {
             if (frame.size() < header_size)
                 continue;
             const auto payload = word(frame, 10);
-            if (word(frame, 0) != 0xffa5 || word(frame, 2) != 1 || payload > max_payload) {
+            if (word(frame, 0) != 0xffa5 || word(frame, 2) != 1 || payload > max_payload_bytes) {
                 frame.clear();
                 continue;
             }
@@ -182,7 +188,7 @@ struct Lane {
             }
             if (attempted) {
                 std::lock_guard<std::mutex> lock(fence->mutex);
-                fence->unconfirmed.insert(req->method);
+                fence->unconfirmed.insert(req->wire_command);
             }
             {
                 std::lock_guard<std::mutex> lock(mutex);
@@ -213,13 +219,13 @@ class Channel final : public NativeChannel {
         lane_->cv.notify_all();
     }
     ControlOperationPtr submit(Method method, std::optional<std::int32_t> value,
-                               Clock::time_point deadline) override {
+                               Clock::time_point deadline, const nlohmann::json& params) override {
         std::lock_guard<std::mutex> lock(lane_->mutex);
         if (lane_->stopping || lane_->occupied)
             return make_completed_control_operation(
                 failure("AXDP interface is busy", false, ControlStatus::Busy));
         lane_->occupied = true;
-        lane_->next.emplace(Request{method, value, deadline, ControlOperationSource{}});
+        lane_->next.emplace(Request{method, value, deadline, params, ControlOperationSource{}});
         auto operation = lane_->next->source.operation();
         lane_->cv.notify_one();
         return operation;

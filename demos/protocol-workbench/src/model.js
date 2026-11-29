@@ -1,3 +1,5 @@
+import {validateExchange} from './sdk-input.js';
+
 const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const own = (value, key) => Object.prototype.hasOwnProperty.call(value, key);
 const pretty = value => JSON.stringify(value, null, 2);
@@ -43,6 +45,13 @@ function initialDraft(desc) {
 function validateValue(value, field, path, definitions) {
   const type = field.type;
   const fail = message => { throw new Error(path + ' ' + message); };
+  if (Array.isArray(field.oneOf)) {
+    const matches = field.oneOf.filter(alternative => {
+      try { validateValue(value, alternative, path, definitions); return true; }
+      catch { return false; }
+    });
+    if (matches.length !== 1) fail('须符合契约中的一种参数格式');
+  }
   if (Array.isArray(field.enum) && !field.enum.some(option => JSON.stringify(option) === JSON.stringify(value))) {
     fail('不在可选值中');
   }
@@ -133,7 +142,8 @@ export function validateDraft(text, timeout, desc) {
   } catch (error) { return {ok:false, message:error.message}; }
 }
 
-export function createWorkbench(invoke, notify = () => {}) {
+export function createWorkbench(invoke, notify = () => {}, apis = []) {
+  const sdkApis = new Map(apis.map(api => [api.id, api]));
   const state = {
     connectionId:null, url:null, status:'disconnected', hostInfo:null, error:null,
     devices:[], deviceKey:'', target:'', methods:[], method:'', adapter:'', descriptor:null,
@@ -272,7 +282,49 @@ export function createWorkbench(invoke, notify = () => {}) {
     }
     state.loading = ''; notify('all');
   }
-  function prepareCall(validation = validateDraft(state.draft, state.timeout, state.descriptor)) {
+  async function inspectAxdpExchange() {
+    const connectionId = state.connectionId, target = state.target;
+    const row = state.devices.find(d => deviceKey(d) === state.deviceKey);
+    if (!connectionId || !target || !row?.online || !row.addressable ||
+        !bindings(row).some(b => b.adapter === 'axdp' && b.online))
+      return {reason:'选择具有在线 AXDP 绑定的设备后可载入请求'};
+    const route = {target, adapter:'axdp'};
+    const changed = () => state.connectionId !== connectionId || state.target !== target;
+    try {
+      const {methods} = await request({op:'methods', ...route});
+      if (changed()) return {reason:'目标已切换'};
+      if (!methods?.some(m => m.name === 'axdp.exchange' && m.adapter === 'axdp'))
+        return {reason:'此 Host 尚未为该设备注册 axdp.exchange'};
+      const descriptor = await request({op:'describe', method:'axdp.exchange', ...route});
+      if (changed()) return {reason:'目标已切换'};
+      if (descriptor?.name !== 'axdp.exchange' || descriptor.adapter !== 'axdp' || descriptor.ambiguous ||
+          !descriptor.callable || descriptor.sideEffect !== 'write')
+        return {reason:'此 Host 未开放 AXDP 透传写权限'};
+      return {connectionId, target, methods, descriptor};
+    } catch (error) {
+      return {reason:errorOf(error).message};
+    }
+  }
+  function stageAxdpExchange(context, params) {
+    if (!context?.descriptor || context.connectionId !== state.connectionId || context.target !== state.target ||
+        state.pending || state.loading) return false;
+    const draft = pretty(params);
+    if (!validateDraft(draft, state.timeout, context.descriptor).ok) return false;
+    resetSelection();
+    Object.assign(state, {adapter:'axdp', methods:distinctMethods(context.methods), method:'axdp.exchange',
+                          descriptor:context.descriptor, draft});
+    notify('all');
+    return true;
+  }
+  function validateCurrentDraft() {
+    const validation = validateDraft(state.draft, state.timeout, state.descriptor);
+    if (validation.ok && state.method === 'axdp.exchange' && state.descriptor?.adapter === 'axdp') {
+      try { validateExchange(validation.params, sdkApis); }
+      catch (error) { return {ok:false, message:error.message}; }
+    }
+    return validation;
+  }
+  function prepareCall(validation = validateCurrentDraft()) {
     const desc = state.descriptor;
     if (state.pending || state.loading || !state.connectionId || desc?.callable !== true || desc.ambiguous || !validation.ok) return null;
     return { generation:selectionGeneration, id:state.connectionId, draft:state.draft, needsConfirmation:desc.sideEffect !== 'read',
@@ -302,7 +354,8 @@ export function createWorkbench(invoke, notify = () => {}) {
     // the cached directory once; never replay the original operation.
     if (record.error?.code === 'unconfirmed_response' && state.connectionId === current.id) void checkConnection();
   }
-  return {state, connect, disconnect, checkConnection, refresh, selectDevice, selectAdapter, selectMethod, prepareCall, send,
+  return {state, connect, disconnect, checkConnection, refresh, selectDevice, selectAdapter, selectMethod,
+          inspectAxdpExchange, stageAxdpExchange, validateCurrentDraft, prepareCall, send,
           setDraft(text) { state.draft = text; notify('input'); },
           setTimeout(value) { state.timeout = value; notify('input'); }};
 }

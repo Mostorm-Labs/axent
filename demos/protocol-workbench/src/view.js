@@ -3,12 +3,13 @@ import { createElement, Activity, Braces, Cable, Check, ChevronDown, ChevronRigh
   Plug, Radio, RefreshCw, Search, SlidersHorizontal, SquareTerminal, X } from 'lucide';
 import { bindings, deviceKey, deviceName, requestFields, validateDraft } from './model.js';
 
+import {escape} from './html.js';
+import {createSdkCatalog} from './sdk-catalog.js';
+
 const icons = { Activity, Braces, Cable, Check, ChevronDown, ChevronRight, CircleAlert,
   CircleCheck, Clock3, Copy, Cpu, FileCode2, History, Layers3, ListFilter, Monitor, Play,
   Plug, Radio, RefreshCw, Search, SlidersHorizontal, SquareTerminal, X };
 const icon = name => `<i data-icon="${name}" aria-hidden="true"></i>`;
-const escape = value => String(value ?? '').replace(/[&<>"']/g, c =>
-  ({'&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;'})[c]);
 const pretty = value => JSON.stringify(value, null, 2);
 const effects = {read:'只读', write:'写入', maintenance:'维护', unspecified:'未声明'};
 const effect = value => effects[value] ?? '未声明';
@@ -49,13 +50,14 @@ function problem(error) {
     <span>${escape(error.message)}</span></div></div>`;
 }
 
-export function createView(root, app) {
+export function createView(root, app, catalog = {apis:[],callbacks:[]}) {
   const state = app.state;
   let query = '', editorTab = 'params', outputTab = 'result', inspected = null, confirmation = null;
   let selectionKey = '', lastCallId = 0, lastCopied = 0;
   root.innerHTML = `<div class="app-shell">
     <header class="topbar"><div class="brand"><img class="brand-mark" src="/axent-mark.png" alt=""><span class="brand-name">Axent</span></div>
       <span class="brand-divider" aria-hidden="true"></span><div class="top-nav">${icon('SquareTerminal')}<span>协议工作台</span></div>
+      <button class="sdk-nav" data-action="open-sdk" aria-haspopup="dialog">${icon('FileCode2')} AXDP 接口目录</button>
       <div class="connection-actions"></div></header>
     <div class="app-body"><aside class="device-sidebar" aria-label="设备浏览器"></aside>
       <main class="workspace"><header class="workspace-header"></header>
@@ -81,6 +83,7 @@ export function createView(root, app) {
         <button type="button" class="primary-button" data-action="confirm-write">确认发送</button></div></form></dialog>
     <div class="sr-only" id="announcement" role="status" aria-live="polite"></div>`;
   const el = selector => root.querySelector(selector);
+  const sdkCatalog = createSdkCatalog(root, catalog, app);
   const device = () => state.devices.find(row => deviceKey(row) === state.deviceKey);
   function updateTop() {
     const label = statusText[state.status];
@@ -197,7 +200,7 @@ export function createView(root, app) {
       el('.editor-gutter').textContent = state.draft.split('\n').map((_, i) => i + 1).join('\n');
       el('.editor-highlight').innerHTML = jsonCode(state.draft) + '\n';
     }
-    const validation = validateDraft(state.draft, state.timeout, state.descriptor);
+    const validation = app.validateCurrentDraft();
     const message = el('#validation'), ready = Boolean(state.descriptor);
     if (message) {
       const denied = ready && !state.descriptor.callable;
@@ -219,7 +222,7 @@ export function createView(root, app) {
     let meta = '', content;
     if (outputTab === 'history') {
       content = state.history.length ? `<div class="history-list">${state.history.map(r => `<button data-record="${r.id}" class="history-row">
-        <time>${new Date(r.time).toLocaleTimeString('zh-CN', {hour12:false})}</time><code>${escape(r.request.method)}</code>
+        <time>${new Date(r.time).toLocaleTimeString('zh-CN', {hour12:false})}</time><code>${escape(r.request.method === 'axdp.exchange' && r.request.params?.api || r.request.method)}</code>
         <span>${escape(r.request.target)}</span><span class="result-status status-${r.status}">${r.status === 'pending' ? '进行中' : r.status === 'success' ? '成功' : '失败'}</span>
         <small>${r.elapsed == null ? '…' : r.elapsed + ' ms'}</small>${icon('ChevronRight')}</button>`).join('')}</div>` :
         emptyState('暂无调用记录', '发送请求后可在这里回看。', 'History');
@@ -249,6 +252,7 @@ export function createView(root, app) {
     mountIcons(el('.output-panel'));
   }
   function render(part = 'all') {
+    sdkCatalog.updateTarget();
     const key = [state.connectionId,state.deviceKey,state.adapter,state.method].join('\u0000');
     if (part === 'input') return updateInputs();
     if (state.result?.id && state.result.id !== lastCallId) {
@@ -307,6 +311,7 @@ export function createView(root, app) {
     if ('output' in data) { outputTab = data.output; inspected = null; updateOutput(); return; }
     if ('record' in data) { inspected = Number(data.record); outputTab = 'result'; updateOutput(); return; }
     switch (data.action) {
+      case 'open-sdk': sdkCatalog.open(); break;
       case 'open-connect': connectDialog(); break;
       case 'reconnect': app.connect(state.url); break;
       case 'close-connect': el('#connection-dialog').close(); break;

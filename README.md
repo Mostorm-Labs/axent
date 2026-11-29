@@ -146,7 +146,9 @@ are under `share/axctl`. [CLI and wire guide](docs/dev/AXCTL_AGENT_GUIDE.md)
 For visual debugging, the Tauri desktop workbench lists devices and adapter
 bindings, shows method contracts, and lets you send a request and inspect the
 reply. It reuses the CLI's `axent::client` library and builds
-independently from the embedded library. [Run the workbench](demos/protocol-workbench/README.md)
+independently from the embedded library. Its offline AXDP catalog lists each SDK
+signature, parameters, callbacks and Alpha/Beta support. The Workbench submits
+SDK calls through one `axdp.exchange` adapter method. [Run the workbench](demos/protocol-workbench/README.md)
 
 ### Try the read-only client
 

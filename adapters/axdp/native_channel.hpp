@@ -8,13 +8,13 @@ namespace axent::axdp {
 // unconfirmed opcode belongs to the attachment, including across idle closes.
 struct AttachmentFence {
     std::mutex mutex;
-    std::set<Method> unconfirmed;
+    std::set<std::uint16_t> unconfirmed;
 };
 class NativeChannel {
   public:
     virtual ~NativeChannel() = default;
     virtual ControlOperationPtr submit(Method method, std::optional<std::int32_t> value,
-                                       std::chrono::steady_clock::time_point deadline) = 0;
+                                       std::chrono::steady_clock::time_point deadline, const nlohmann::json& params) = 0;
     virtual void stop() = 0;
 };
 std::shared_ptr<NativeChannel> make_channel(transport::HidDeviceInfo device, HidFactory hid,

@@ -9,7 +9,7 @@ class SdkCodec {
     virtual ~SdkCodec() = default;
     virtual unsigned report_id() const = 0;
     virtual std::chrono::milliseconds response_timeout() const = 0;
-    virtual Packet encode(Method method, std::optional<std::int32_t> value) = 0;
+    virtual Packet encode(Method method, std::optional<std::int32_t> value, const nlohmann::json& params) = 0;
     // Only complete, bounded frames with the expected response command/address
     // reach this decoder. The vendor parser verifies the CRC before callbacks.
     virtual std::optional<ControlResult> decode(const Packet& frame) = 0;

@@ -1,4 +1,5 @@
 #include "sdk_codec.hpp"
+#include "exchange.hpp"
 #include "axent/control/control_contract.hpp"
 // Match the private namespace of the linked vendor archive. No SDK type
 // crosses sdk_codec.hpp or the adapter's installed header.
@@ -8,6 +9,7 @@
 #include "message_sender.h"
 #undef FbfHelper
 #undef axdp
+#include "sdk_api_dispatch.hpp"
 #include <algorithm>
 
 namespace axent::axdp {
@@ -23,9 +25,12 @@ class PacketSender final : public sdk::MessageSender {
   public:
     PacketSender() : MessageSender(nullptr) {}
     int send(const std::uint8_t* bytes, std::uint32_t size) override {
+        if (++count != 1 || size > sdk::kHeaderSize + max_payload_bytes)
+            return -1;
         packet.assign(bytes, bytes + size);
         return static_cast<int>(size);
     }
+    unsigned count = 0;
     Packet packet;
 };
 
@@ -82,12 +87,24 @@ class Codec final : public SdkCodec, private sdk::EventCallbackDelegate {
     ~Codec() override { engine_.unregisterCbDelegate(this); }
     unsigned report_id() const override { return ReportId; }
     std::chrono::milliseconds response_timeout() const override { return engine_.response_timeout(); }
-    Packet encode(Method method, std::optional<std::int32_t> value) override {
+    Packet encode(Method method, std::optional<std::int32_t> value, const Json& params) override {
         method_ = method;
         value_ = value;
         sender_->packet.clear();
+        sender_->count = 0;
         int status = -1;
         switch (method) {
+        case Method::Exchange:
+            if (params.contains("api")) {
+                status = dispatch_sdk_api(engine_, ReportId == 0, params.at("api").get<std::string>(),
+                                          params.at("args"));
+                break;
+            } else {
+                auto bytes = unhex_payload(params.at("payloadHex").get_ref<const std::string&>());
+                sdk::ProtocolMessage frame(params.at("command").get<std::uint16_t>(), bytes.data(),
+                    static_cast<std::uint16_t>(bytes.size()), params.value("destination", 2));
+                return Packet(frame.data(), frame.data() + frame.length());
+            }
         case Method::GetDeviceInfo:
             status = engine_.getDeviceInfo();
             break;
@@ -104,10 +121,21 @@ class Codec final : public SdkCodec, private sdk::EventCallbackDelegate {
             status = engine_.setHumanDetectionBlind(static_cast<sdk::EnableState>(value.value()));
             break;
         }
-        return status == 0 ? std::move(sender_->packet) : Packet{};
+        return status == 0 && sender_->count == 1 ? std::move(sender_->packet) : Packet{};
     }
     std::optional<ControlResult> decode(const Packet& frame) override {
         const auto n = frame.size() - sdk::kHeaderSize;
+        if (method_ == Method::Exchange) {
+            // The generic SDK parser checks the CRC without running a typed callback
+            // that may assume a particular payload layout or require extra state.
+            sdk::MessageParser parser;
+            if (parser.parse(frame.data(), static_cast<std::uint16_t>(frame.size())) !=
+                sdk::MessageParser::ParseState::Done)
+                return {};
+            auto message = parser.message();
+            return ControlResult{ControlStatus::Ok, {{"command", message->header().cmd()},
+                {"payloadHex", hex_payload(message->payload().data(), message->header().len())}}};
+        }
         if (method_ == Method::GetDeviceInfo) {
             if (ReportId == 0 ? n != sizeof(sdk::DevInfoSt)
                               : !valid_beta_info(frame.data() + sdk::kHeaderSize, n))

@@ -21,6 +21,26 @@ if(AXENT_NODE_EXECUTABLE)
 endif()
 
 if(TARGET axent::client)
+    find_package(Python3 QUIET COMPONENTS Interpreter)
+    if(TARGET axent::axdp_usb AND Python3_Interpreter_FOUND)
+        set(api_catalog "${PROJECT_SOURCE_DIR}/adapters/axdp/api_catalog.json")
+        set(reference_cases "${CMAKE_CURRENT_BINARY_DIR}/sdk_reference_cases.inc")
+        add_custom_command(OUTPUT "${reference_cases}"
+            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/generate_sdk_reference.py" "${api_catalog}" "${reference_cases}"
+            DEPENDS "${api_catalog}" generate_sdk_reference.py VERBATIM)
+        add_executable(axentd_axdp_api_matrix axdp_api_matrix.cpp sdk_reference_frames.cpp "${reference_cases}")
+        get_target_property(reference_includes axent_axdp_sdk INCLUDE_DIRECTORIES)
+        target_include_directories(axentd_axdp_api_matrix SYSTEM PRIVATE "${CMAKE_CURRENT_BINARY_DIR}" ${reference_includes})
+        target_compile_definitions(axentd_axdp_api_matrix PRIVATE AXDP_API=)
+        target_include_directories(axentd_axdp_api_matrix PRIVATE
+            "${PROJECT_SOURCE_DIR}/apps/axentd" "${PROJECT_SOURCE_DIR}/adapters/axdp")
+        target_link_libraries(axentd_axdp_api_matrix PRIVATE axentd_device_info axent::client
+            axent::axdp_usb axent::transport_hidapi)
+        axent_enable_warnings(axentd_axdp_api_matrix)
+        add_test(NAME axentd_axdp_api_matrix COMMAND axentd_axdp_api_matrix
+            "${api_catalog}" "${CMAKE_CURRENT_BINARY_DIR}/api-matrix-devices.csv")
+        set_tests_properties(axentd_axdp_api_matrix PROPERTIES TIMEOUT 120)
+    endif()
     add_executable(axentd_multibinding_test multibinding_control_test.cpp)
     target_include_directories(axentd_multibinding_test PRIVATE "${PROJECT_SOURCE_DIR}/apps/axentd")
     target_link_libraries(axentd_multibinding_test PRIVATE axentd_device_info axent::libaxent axent::client ixwebsocket::ixwebsocket)

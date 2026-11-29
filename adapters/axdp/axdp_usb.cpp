@@ -2,6 +2,7 @@
 #include "axent/adapters/axtp_adapter.hpp"
 #include "usb_catalog.hpp"
 #include "native_channel.hpp"
+#include "exchange.hpp"
 #include "axent/core/control_operation_source.hpp"
 
 #include <algorithm>
@@ -224,6 +225,8 @@ public:
             if (native_ || handlers_.count(def.method))
                 candidate.methods.push_back(
                     {def.name, def.write ? RiskLevel::Confirm : RiskLevel::Safe, true, def.write});
+        if (native_)
+            candidate.methods.push_back({"axdp.exchange", RiskLevel::Confirm, true, true});
         return {std::move(candidate)};
     }
     std::vector<DeviceSnapshot> discover() override;
@@ -247,6 +250,8 @@ public:
     }
 
 private:
+    ControlOperationPtr submit_native(const std::string& id, Method method, std::optional<std::int32_t> value,
+                                      const Json& params, ControlCallOptions options);
     static void run_timer(std::shared_ptr<DeadlineQueue> queue);
     std::filesystem::path csv_;
     Enumerate enumerate_;
@@ -348,8 +353,26 @@ std::vector<DeviceSnapshot> UsbAdapter::discover() {
     return snapshots;
 }
 
+ControlOperationPtr UsbAdapter::submit_native(const std::string& id, Method method,
+                                             std::optional<std::int32_t> value, const Json& params,
+                                             ControlCallOptions options) {
+    std::lock_guard<std::mutex> lock(deadlines_->mutex);
+    auto binding = bindings_.find(id);
+    if (binding == bindings_.end()) return make_completed_control_operation(
+        {ControlStatus::NotFound, {{"error", "AXDP device not found"}, {"delivery", "not_sent"}}});
+    auto& b = binding->second;
+    if (!b.fence) b.fence = std::make_shared<AttachmentFence>();
+    if (!b.channel) b.channel = make_channel(b.device, native_, b.fence);
+    return b.channel->submit(method, value, options.deadline.value_or(Clock::now() + options.timeout), params);
+}
+
 ControlOperationPtr UsbAdapter::call_async(const std::string& id, const std::string& name, const Json& params,
                                            ControlCallOptions options) {
+    if (native_ && name == "axdp.exchange") {
+        if (!valid_exchange_request(params)) return make_completed_control_operation(
+            {ControlStatus::InvalidArgument, {{"error", "invalid AXDP exchange parameters"}}});
+        return submit_native(id, Method::Exchange, {}, params, options);
+    }
     const auto it = std::find_if(std::begin(definitions), std::end(definitions),
                                  [&](const auto& method) { return name == method.name; });
     if (it == std::end(definitions))
@@ -364,16 +387,7 @@ ControlOperationPtr UsbAdapter::call_async(const std::string& id, const std::str
     if (it->write ? !arg : (!params.is_object() || (!params.empty() && !info_params)))
         return make_completed_control_operation(
             {ControlStatus::InvalidArgument, {{"error", "invalid AXDP parameters"}}});
-    if (native_) {
-        std::lock_guard<std::mutex> lock(deadlines_->mutex);
-        auto binding = bindings_.find(id);
-        if (binding == bindings_.end()) return make_completed_control_operation(
-            {ControlStatus::NotFound, {{"error", "AXDP device not found"}, {"delivery", "not_sent"}}});
-        auto& b = binding->second;
-        if (!b.fence) b.fence = std::make_shared<AttachmentFence>();
-        if (!b.channel) b.channel = make_channel(b.device, native_, b.fence);
-        return b.channel->submit(it->method, arg, options.deadline.value_or(Clock::now() + options.timeout));
-    }
+    if (native_) return submit_native(id, it->method, arg, params, options);
     auto op = std::make_shared<Pending>();
     op->device = id;
     op->deadline = options.deadline.value_or(Clock::now() + options.timeout);
@@ -487,6 +501,7 @@ static AdapterRegistration registration_for(std::filesystem::path csv, Enumerate
         registration.methods.push_back({def.name, std::nullopt, def.write ? schema : "Empty",
                                         def.write ? "Acknowledgement" : schema, def.callback, public_contract(def)});
     }
+    if (native) registration.methods.push_back(exchange_method());
     auto adapter = std::make_shared<UsbAdapter>(std::move(csv), std::move(enumerate),
                                                 std::move(methods), std::move(trace), native);
     registration.adapter = adapter;

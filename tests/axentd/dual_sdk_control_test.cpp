@@ -61,6 +61,16 @@ void verify(const std::filesystem::path& csv)
     for (const auto& binding : host.discover_devices()) group.bindings.push_back({binding.adapter, binding.id});
     check(group.bindings.size() == 2 && host.configure_device_groups({group}, error),
           "configure two discovered bindings as one logical device");
+    {
+        axent::daemon::DeviceInfoControl read_only(host, 30s, "foreground", false);
+        check(read_only.start("127.0.0.1", 0), "start the default read-only endpoint");
+        axent::client::Client observer;
+        check(observer.connect("ws://127.0.0.1:" + std::to_string(read_only.local_port()), "observer", 2s).ok(),
+              "connect to read-only host");
+        auto rejected = observer.call(target, "axdp.exchange", R"({"command":535,"payloadHex":""})", 2s, "axdp");
+        check(rejected.code == "forbidden" && rejected.delivery == "not_sent" && axdp.opens.empty(),
+              "the read-only host rejects opaque frames before opening any device");
+    }
     axent::daemon::DeviceInfoControl server(host, 30s, "foreground", true);
     check(server.start("127.0.0.1", 0), "start daemon control endpoint");
     axent::client::Client client;
@@ -77,6 +87,14 @@ void verify(const std::filesystem::path& csv)
         std::lock_guard lock(axdp.mutex);
         check(axdp.opens.empty() && axdp.write_count.empty(), "identity must not probe the AXDP carrier");
     }
+    const auto invalid_args = client.call(target, "axdp.exchange",
+        R"json({"api":"DeviceAccessor.setPromptToneVolume(int32_t)","args":{"volume":"high"}})json", 2s, "axdp");
+    check(invalid_args.code == "invalid_argument" && invalid_args.delivery == "not_sent" && axdp.opens.empty(),
+          "SDK argument validation reaches the client before opening HID");
+    const auto unknown_api = client.call(target, "axdp.exchange",
+        R"json({"api":"DeviceAccessor.unknownForFixture()","args":{}})json", 2s, "axdp");
+    check(unknown_api.code == "not_supported" && unknown_api.delivery == "not_sent" && axdp.opens.empty(),
+          "unknown SDK signature is never sent");
     auto vendor_info = std::async(std::launch::async, [&] {
         return client.call(target, "device.getInfo", "{}", 3s, "axdp");
     });
@@ -94,6 +112,12 @@ void verify(const std::filesystem::path& csv)
             return client.call(target, method, params.dump(), 3s);
         });
     };
+    auto named_query = issue("axdp.exchange",
+        {{"api", "DeviceAccessor.getPromptToneVolume()"}, {"args", Json::object()}});
+    auto named_frame = axdp.request(path, 0x217, {}, 5);
+    axdp.reply(path, named_frame, {11, 0, 0, 0}, 5);
+    check(body(named_query.get()).at("payloadHex") == "0b000000",
+          "named exchange uses the SDK encoder and returns correlated device bytes through WS");
     std::uint8_t volume = 11;
     auto read_volume = [&] {
         auto query = issue("axdp.getPromptToneVolume", Json::object());
@@ -123,7 +147,7 @@ void verify(const std::filesystem::path& csv)
     check(fenced.code == "busy" && fenced.delivery == "not_sent" && !fenced.retryable,
           "an unconfirmed SDK write must fence another submission of the same opcode");
     std::lock_guard lock(axdp.mutex);
-    check(axdp.opens.at(path) == 1 && axdp.write_count.at(path) == 5 && axdp.writes[path].empty() &&
+    check(axdp.opens.at(path) == 1 && axdp.write_count.at(path) == 6 && axdp.writes[path].empty() &&
           axtp.identifies == 1 && axtp.reads == 1,
           "each operation must reach exactly its selected carrier with no duplicate submission");
 }
