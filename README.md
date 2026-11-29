@@ -5,8 +5,8 @@ Touch/Mouse samples and private AXTP framing adapters for product hosts.
 
 Axent is a device-control runtime core with a stable extension and host model.
 It exposes AXTP-oriented control surfaces, manages device sessions, and routes
-device commands through AXDP, AXTP, TEA, or mock adapters without accepting
-product-specific workflow logic into Core.
+device commands through adapters. The current host supports mock devices and a
+real AXTP HID path. AXDP and TEA integration into the host is planned.
 
 Architecture guardrails:
 
@@ -17,25 +17,39 @@ Architecture guardrails:
 - [Axent Extension Model](docs/architecture/AXENT_EXTENSION_MODEL.md)
 - [Codex Guardrails](docs/dev/CODEX_GUARDRAILS.md)
 
-## Axent Library And Daemon Model
+## Client, daemon and embedded host
 
-`libaxent` is the current library target for the first-stage implementation. It
-contains the core runtime and the present static adapter/host pieces while the
-project moves toward narrower `core`, `extension`, `client`, `adapter`, and
-`host` targets.
+The unified control design has two entry points into the device runtime.
 
-`axentd` is the default daemon host for `libaxent`. It is responsible for
-owning physical devices on a PC so multiple frontend products do not compete
-for the same HID/AXTP transport.
+```text
+Planned client path
+  axctl / new NearSync → axent::client → AXTP over WebSocket → axentd
+    → AxentHost → Broker → selected adapter → device SDK → device
 
-Products such as Nearcast should normally use the Axent client and extension
-boundaries. Controlled embedded-host scenarios may link `libaxent`, but product
-logic, rendering policy, and product state machines must remain outside Axent
-Core.
+Existing embedded path
+  NearCast → axent::libaxent (in process)
+    → AxentHost → Broker → selected adapter → device SDK → device
+```
 
-Axent relays encoded media frames and metadata. It does not own Nearcast
-rendering policy. Nearcast keeps `MediaCore`, H.264/AAC assembly, render clock,
-late drop, catch-up, D3D11, WASAPI, overlay, and UI behavior.
+- **`axent::client` (planned)** is the library shared by `axctl` and the new NearSync client.
+  It discovers or starts the local daemon on demand, or connects to an explicitly selected endpoint.
+  It sends requests and matches responses. The CLI owns command parsing and JSONL output.
+- **`axentd`** is the background process on the computer connected to the devices.
+  It runs an `AxentHost` and owns the handles for its callers. Today's daemon serves
+  the existing management WebSocket API. Wiring the AXTP WebSocket endpoint into the
+  daemon and implementing `axctl` and the client library are planned work.
+- **`axent::libaxent`** provides the device-side runtime. `AxentHost` manages devices,
+  sessions and leases. Its `Broker` uses the route manager to select an adapter and
+  dispatch a request. The adapter calls the underlying SDK.
+- **NearCast** links `axent::libaxent` directly and manages its own `AxentHost`.
+  Its embedded path runs independently of the daemon and client library. Each host
+  manages its own sessions. An embedded host and the daemon may open the same device
+  when the driver or SDK supports concurrent access. Rendering and product policy stay in NearCast.
+
+For wire examples, module boundaries and delivery milestones, see the
+[unified control design](docs/superpowers/specs/2026-11-29-unified-protocol-control-design.md),
+[implementation plan](docs/superpowers/plans/2026-11-29-axctl-device-control.md) and
+[axctl agent guide](docs/dev/AXCTL_AGENT_GUIDE.md).
 
 ## New Axent Mainline
 
@@ -171,11 +185,9 @@ them with `--hid-vid`, `--hid-pid`, `--hid-usage-page`, `--hid-usage`,
 When no matching HID device is present, the real adapter simply discovers zero
 devices and daemon startup continues. When a discovered AXTP device is selected,
 the adapter lazily opens the HID transport, runs the AXTP app-ready handshake,
-and forwards JSON control calls through the runtime SDK. This lets `axentd`
-remain the single resource owner on a PC without making development machines
-require hardware. Nearcast can either connect to this daemon through the Axent
-client boundary or use a controlled embedded-host path; it must keep
-`MediaCore` and renderer policy outside Axent.
+and forwards JSON control calls through the runtime SDK. Clients of that daemon
+share its device sessions. NearCast's embedded host manages its own sessions
+and retains its media and rendering policy.
 
 The development profile binds WebSocket to LAN by default and has no
 authentication. Use only on trusted networks until the hardening stage adds

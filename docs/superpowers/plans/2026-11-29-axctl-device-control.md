@@ -2,6 +2,26 @@
 
 实现分支为 `codex/axctl-device-control`，Axent 基线为 `19ae0743b2`。设备上位机的 axentd 长期持有设备会话，本机与远程 axctl 均通过 AXTP over WebSocket 调用这个宿主。每个阶段给出独立可验收的结果。接口与所有权决策见[设计文档](../specs/2026-11-29-unified-protocol-control-design.md)。
 
+## 下一步的交付顺序
+
+下文阶段 0–5 描述工作范围。首个可演示版本横跨阶段 1 和 2：手动在回环启动 daemon，用新 CLI 读出一台指定设备的信息。先使用夹具公布的固定 Endpoint，使这次验证独立于服务自动启动、设备清单私有扩展和新硬件 SDK。
+
+| 交付 | 主要改动 | 验收证据 |
+| --- | --- | --- |
+| A · 服务端只读方法 | 在 `apps/axentd/` 装配可选 `AxtpControlEndpoint`。启动前注册 `device.getInfo` 异步 handler 并持有注册 token。按 `m.dst` 解析已发现的设备，通过 Host 和 Broker 下发。 | 用独立 WS 客户端完成握手。两台脚本设备返回不同身份，验证请求关联、目标选择、标准结果和错误。 |
+| B · 共享客户端与薄 CLI | 在 `client/` 实现出站 WS transport，接入 runtime 客户端；在 `apps/axctl/` 接入 `--connect`、`info` 和 `--json`。A、B 可按相同的报文样例分别开发。 | 用两个独立进程执行 `axctl --connect <url> info <endpoint> --json`。结果通过固定版本的 schema 校验，设备侧计数恰为一次。随后用支持该方法的 AXTP 真机单独验收。 |
+| C · 设备会话与后台启动 | A、B 联通后，先完成按设备冷开与热复用，再在同一客户端库接入实例发现、普通后台启动、系统服务复用和空闲退出。 | 并发首次调用一个设备只握手一次，100 次热调用额外打开次数为零；另一台设备可继续响应。两个客户端在服务未运行时同时启动，得到同一实例。 |
+| D · 能力目录和 Codex 并发 | 接入 `devices`、`methods`、`describe` 和 `session --jsonl`。静态定义来自 registry 与登记的扩展，在线能力由 Host 查询。 | Codex 能仅凭随包资料选择设备并提交两项并发请求，按 ID 关联乱序响应。写入后断线时，下发一次并报告结果未知。 |
+| E · 多协议和产品接入 | 共享调用契约稳定后，设备端可以和 D 并行开发。先用双绑定夹具验证选路，再接 AXDP 真机、可选 TEA 和 NearSync 客户端。 | 一台设备只枚举一次，身份查询走 AXTP、提示音量走 AXDP。NearSync 与 CLI 使用同一客户端库；在支持共享打开的设备上验证 NearCast 嵌入路径和 daemon 同机运行。 |
+
+**第一轮实现要解开的三个接口问题**
+
+- **服务端方法。** 当前 `axentd` 将原有管理 WS 接到 `ControlPlane`。新模式使用单独的回环端点。旧 mock 的 `device.info` 返回宿主快照，首轮夹具应实现固定 registry 的 `device.getInfo`，保留旧方法的回包。用 `control::validate_payload` 校验请求与成功响应，空对象或错误形状不得冒充合法的 `DeviceInfo`。[daemon 入口](../../../apps/axentd/main.cpp) · [mock 实现](../../../src/adapters/mock_adapter.cpp) · [契约校验](../../../src/control/control_contract.cpp)
+- **设备冷启动。** `AxentHost::call_endpoint` 按目标异步分发，真实 AXTP 适配器的异步调用要求物理会话已经就绪。先将目标解析为确定绑定，在工作线程取得对应的控制租约，再下发并保留 Endpoint 元数据。用请求总期限覆盖排队、握手和设备调用，先测这个链路，再引入空闲缓存。[Host 会话与分发](../../../src/host/axent_host.cpp) · [AXTP 适配器](../../../src/adapters/axtp_adapter.cpp)
+- **客户端主动拨号。** 固定 runtime 的 `connect(WebSocketEndpoint)` 当前返回 `NotSupported`。客户端库提供支持主动拨号的 WS transport，通过 `attachTransport` 接入 runtime，复用握手与请求 ID 机制。CLI 负责展示结果。[固定版本的 runtime 客户端](../../../third_party/axtp-cpp-runtime/include/sdk/axtp_client.hpp)
+
+每份涉及构建目标的改动都检查实际链接依赖。首次接入 daemon 验证旧管理 WS 和嵌入 Host 的租约释放；首次接入客户端验证外部程序可以只链接 `axent::client`。公开契约或子模块提交变化时，再执行干净递归构建及独立 NearCast 检出验证。
+
 ### 0 · 固定 AXDP 基线（已完成源码和离线验证）
 
 在原 Gitee `main` 快照上合入 `develop@c836709` 的协议更新，来源见[依赖记录](../../../THIRD_PARTY_LOCK.md)。已在 macOS arm64 编译 SDK，使用模拟 HID 报文验证了人体检测屏蔽和提示音量读写。真机验证在阶段 4 进行。
