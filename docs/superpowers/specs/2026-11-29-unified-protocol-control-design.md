@@ -2,6 +2,38 @@
 
 基线为 Axent `19ae0743b2`。本期目标是让命令行和 AXTP WebSocket 调用方操作同一组设备能力，并支持一台设备由多个协议适配器协同服务。
 
+## 源码目录与构建边界
+
+两个可执行程序各有应用目录，跨进程复用的客户端能力有自己的库目录。下图为实现布局；本次先落地已有的 `apps/axentd/main.cpp`，后续目录随第一份实际源码建立。
+
+```text
+apps/
+  axentd/                    daemon 入口、命令行配置、服务就绪和退出、端点与设备装配
+    main.cpp
+  axctl/                     CLI 入口、命令、JSON / JSONL 输入输出与退出码
+client/
+  include/axent/client/      axctl 和 NearSync 共用的客户端公开头文件
+  src/                       本机实例发现与按需启动、AXTP 出站连接、请求关联
+adapters/<protocol>/         按需接入的新设备后端，以独立 CMake 目标封装 SDK
+providers/<provider>/        新增的音视频流或传输实现，按平台和依赖独立构建
+include/axent/               现有公开头文件与嵌入式 Host API
+src/                         现有库与工具源码，按各 CMake 目标显式编译
+tests/                       既有测试，新应用与客户端测试按 axentd/、axctl/、client/ 归档
+packaging/{macos,windows}/   各平台已有的服务注册与发布模板
+docs/dev/                    随版本发布的 CLI 手册与 JSONL schema 源文件
+```
+
+| 构建目标 | 允许的依赖与职责 |
+| --- | --- |
+| `axctl`（规划） | 私有链接 `axent::client`。CLI 负责解析命令、管理 JSONL 管道和呈现结果。 |
+| `axent::client`（规划） | 独立供 NearSync 链接。客户端头文件只暴露调用契约，AXTP runtime、出站 WS 和本机启动实现留在私有依赖中。客户端可在运行时启动已安装的 axentd，其链接依赖中没有 daemon、设备 SDK 或 libaxent。 |
+| `axentd` | 作为宿主向下依赖 `axent::libaxent`，保留现有管理 WS。新增 AXTP 模式组合已有 `axent::axtp_control_endpoint` 和选定的适配器。daemon 专属的空闲回收策略、服务状态与参数留在应用目录。 |
+| `axent::libaxent` | 继续提供 NearCast 进程内 Host。库的源码列表、公开头文件、传递链接与启动路径独立于两个应用及客户端库。 |
+
+**已有代码的归属。** `src/cli/options.cpp` 已经编进 libaxent，因此新 CLI 或 daemon 的专属选项写在各自的应用目录。`src/cli/main.cpp`、`src/cli/axtpctl_main.cpp`、`src/tooling/` 继续承载已有命令。新适配器通过服务端装配，复用现有 Adapter 契约；与库内骨架共存时选用不同的实现类型，避免重复定义。确需扩展通用的 Host 或 Adapter 契约时，单独说明嵌入式需求及兼容性，并在该变更中验证现有调用方。
+
+**CMake 与发布。** 新模块在各自目录的 `CMakeLists.txt` 中显式列举源码和依赖，根构建通过 `add_subdirectory` 选择模块。当前单文件 daemon 保留原目标定义，拆出多文件时继续保持同一目标名和二进制输出目录。新增 `AXENT_BUILD_AXCTL` 开关计划在独立构建时默认开启、作为子项目时默认关闭。NearSync 可单独选择客户端库。既有 `axentd` 和 `axtpctl` 沿用各自的构建条件，NearCast 的脚本工具包继续按原目标取 `axtpctl` 产物。应用手册、schema 和平台服务模板由对应的工具或服务安装组件发布。
+
 ## 上位机部署与调用路径
 
 设备接在上位机上。NearSync 和 `axctl` 共用 Axent 客户端库，均通过 AXTP over WebSocket 访问同一个独立的 `axentd` 进程。客户端库处理本地服务发现、按需启动、连接和协议版本协商。远端客户端直接连接指定的受权端点。在这条调用路径中，daemon 管理自己的设备目录、SDK 会话和句柄。NearSync 的 UI、用户偏好和业务流程归产品层，Axent 提供可独立构建和发布的客户端及设备服务。

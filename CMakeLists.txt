@@ -261,7 +261,7 @@ if(TARGET axent::transport_websocket_ix)
     )
     axent_enable_warnings(axent_websocket_control)
 
-    add_executable(axentd src/daemon/main.cpp)
+    add_executable(axentd apps/axentd/main.cpp)
     target_link_libraries(axentd PRIVATE axent_websocket_control)
     axent_enable_warnings(axentd)
 endif()

@@ -8,6 +8,14 @@
 
 ### 1 · 常驻 Host 与设备会话复用
 
+先按[源码目录与构建边界](../specs/2026-11-29-unified-protocol-control-design.md#源码目录与构建边界)隔离目标。daemon 入口已从 `src/daemon/main.cpp` 原样迁入 `apps/axentd/main.cpp`。后续 daemon 生命周期和专属参数写在同一目录；CLI 与客户端代码分别放在 `apps/axctl/`、`client/`。
+
+目录边界按三种构建验收：
+
+1. 从顶层构建 daemon 和工具。检查原有 `axentd` 文件名、输出目录、启动参数，以及 `axent axtp` 与 `axtpctl` 的兼容性。
+2. 用外部 CMake 项目执行 `add_subdirectory(... EXCLUDE_FROM_ALL)` 并仅链接 `axent::libaxent`。构建并启动 mock Host，检查实际构建图中没有两个应用、客户端库或它们新增的平台依赖。NearCast 现有脚本工具打包仍可取得 `axtpctl`。
+3. 客户端目标落地后，用第二个独立消费者仅链接 `axent::client`，关闭新 CLI，核对可成功编译链接且不构建 daemon、libaxent 或设备后端。在依赖边界测试中覆盖新增的源码目录和实际链接闭包。
+
 在 axentd 的现有 Host 中装配设备目录、设备级调用队列和可回收的会话。把物理句柄与请求租约分开。相同绑定并发首次打开只执行一次；设备拔出或停服时取消排队、退役旧会话，丢弃旧代次回包。新增模式显式启用，使用与旧管理入口分开的监听配置。
 
 同一 daemon 支持普通后台进程和系统服务两种启动方式。首次本地调用按服务端点协调实例启动并验证就绪状态。验收覆盖以下情况：
