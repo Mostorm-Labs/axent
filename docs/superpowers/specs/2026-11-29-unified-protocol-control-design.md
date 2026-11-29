@@ -30,7 +30,7 @@ docs/dev/                    随版本发布的 CLI 手册与 JSONL schema 源�
 | `axentd` | 作为宿主向下依赖 `axent::libaxent`，保留现有管理 WS。新增 AXTP 模式组合已有 `axent::axtp_control_endpoint` 和选定的适配器。daemon 专属的空闲回收策略、服务状态与参数留在应用目录。 |
 | `axent::libaxent` | 继续提供 NearCast 进程内 Host。库的源码列表、公开头文件、传递链接与启动路径独立于两个应用及客户端库。 |
 
-**已有代码的归属。** `src/cli/options.cpp` 已经编进 libaxent，因此新 CLI 或 daemon 的专属选项写在各自的应用目录。`src/cli/main.cpp`、`src/cli/axtpctl_main.cpp`、`src/tooling/` 继续承载已有命令。新适配器通过服务端装配，复用现有 Adapter 契约；与库内骨架共存时选用不同的实现类型，避免重复定义。确需扩展通用的 Host 或 Adapter 契约时，单独说明嵌入式需求及兼容性，并在该变更中验证现有调用方。
+**已有代码的归属。** `src/cli/options.cpp` 已经编进 libaxent，因此新 CLI 或 daemon 的专属选项写在各自的应用目录。`src/cli/main.cpp`、`src/cli/axtpctl_main.cpp`、`src/tooling/` 继续承载已有命令。同一协议的每项设备方法只在对应的适配器实现一次，daemon 和嵌入式 Host 按需装配同一实现。现有 AXDP/TEA 骨架若需保留，则保持不可用状态或委托给该实现。每个 Host 对同一个协议绑定只注册一个可执行后端。设备路由与进程内租约复用 libaxent 的逻辑，daemon 仅增加进程寿命和热会话保留策略。确需扩展通用的 Host 或 Adapter 契约时，单独说明嵌入式需求及兼容性，并在该变更中验证现有调用方。
 
 **CMake 与发布。** 新模块在各自目录的 `CMakeLists.txt` 中显式列举源码和依赖，根构建通过 `add_subdirectory` 选择模块。当前单文件 daemon 保留原目标定义，拆出多文件时继续保持同一目标名和二进制输出目录。新增 `AXENT_BUILD_AXCTL` 开关计划在独立构建时默认开启、作为子项目时默认关闭。NearSync 可单独选择客户端库。既有 `axentd` 和 `axtpctl` 沿用各自的构建条件，NearCast 的脚本工具包继续按原目标取 `axtpctl` 产物。应用手册、schema 和平台服务模板由对应的工具或服务安装组件发布。
 
@@ -106,7 +106,7 @@ flowchart LR
 
 ## 面向 Codex 的交付
 
-和程序一起离线分发[上位机调用手册](../../dev/AXCTL_AGENT_GUIDE.md)、[会话行格式](../../dev/axctl-session-v1.schema.json)、与构建版本一致的方法目录、各方法的参数与结果 schema 及可回放样例。CLI 将 `axctl methods <endpoint> --json` 的实际可用能力与 `axctl describe <method> --json` 的静态定义分开。Codex 先发现目标、核对副作用及参数，再发出调用。CLI 将 JSONL 的字符串 id 映射为该连接的 AXTP 整型请求 ID；请求结果可乱序，设备执行状态和重试条件应体现在机器可读字段中。
+和程序一起离线分发[上位机调用手册](../../dev/AXCTL_AGENT_GUIDE.md)、[会话行格式](../../dev/axctl-session-v1.schema.json)、与构建版本一致的方法目录、各方法的参数与结果 schema 及可回放样例。CLI 将 `axctl methods <endpoint> --json` 的实际可用能力与 `axctl describe <method> --json` 的静态定义分开。Codex 先发现目标、核对副作用及参数，再发出调用。CLI 只将 JSONL 字符串 id 关联到客户端库返回的调用句柄。共享客户端库使用 runtime 的请求分配与匹配机制，按连接代次跟踪在途调用；NearSync 和 CLI 共用这一条实现路径。本地和远程仅在选择端点及本地启动策略上有区别。方法参数、结果和静态描述由同一份版本化契约生成，客户端可预检，Host 依同一契约校验并按实时设备能力及权限决定是否执行。
 
 ## 一台设备的多个协议绑定
 
