@@ -739,6 +739,16 @@ namespace axdp {
                 }
                 break;
             }
+            case axdp::UniCmd::CommonSetPromptToneVolume: {
+                uint32_t *pv = (uint32_t *) payload.data();
+                cb_->onSetPromptToneVolume(pv[0]);
+                break;
+            }
+            case axdp::UniCmd::CommonGetPromptToneVolume: {
+                int32_t *pv = (int32_t *) payload.data();
+                cb_->onGetPromptToneVolume(pv[0]);
+                break;
+            }
             case axdp::UniCmd::CommonSetConfigJsonBySn: {
                 if (cb_) cb_->onSetConfigJsonBySn(result);
                 break;
@@ -785,6 +795,18 @@ namespace axdp {
             case axdp::UniCmd::CommonGetComboKey: {
                 if (cb_) {
                     cb_->onGetComboKey(result);
+                }
+                break;
+            }
+            case axdp::UniCmd::CommonSetHumanDetectionBlind: {
+                if (cb_) {
+                    cb_->onSetHumanDetectionBlind(EnableState(result));
+                }
+                break;
+            }
+            case axdp::UniCmd::CommonGetHumanDetectionBlind: {
+                if (cb_) {
+                    cb_->onGetHumanDetectionBlind(result);
                 }
                 break;
             }

@@ -1160,6 +1160,22 @@ namespace axdp {
         return send(msg);
     }
 
+    int DeviceAccessorImpl::getHumanDetectionBlind(){
+        MsgPtr msg(axdp::MessageBuilder::pack(
+            UniCmd::CommonGetHumanDetectionBlind, kDefaultDst
+            ));
+        return send(msg);
+    }
+
+    int DeviceAccessorImpl::setHumanDetectionBlind(EnableState state) {
+        uint32_t tmp = utils::htonl(uint32_t(state));
+        MsgPtr msg(axdp::MessageBuilder::pack(
+            UniCmd::CommonSetHumanDetectionBlind, kDefaultDst,
+            (uint8_t *) &tmp, sizeof(uint32_t)
+            ));
+        return send(msg);
+    }
+
     int DeviceAccessorImpl::getAutoShutDown(){
         MsgPtr msg(axdp::MessageBuilder::pack(
             UniCmd::CommonGetAutoShutDown, kDefaultDst
@@ -1188,6 +1204,22 @@ namespace axdp {
         MsgPtr msg(axdp::MessageBuilder::pack(
             UniCmd::CommonSetTipsStatus, kDefaultDst,
             (uint8_t *) &tmp, sizeof(uint32_t)
+            ));
+        return send(msg);
+    }
+
+    int DeviceAccessorImpl::getPromptToneVolume() {
+        MsgPtr msg(axdp::MessageBuilder::pack(
+            UniCmd::CommonGetPromptToneVolume, kDefaultDst
+            ));
+        return send(msg);
+    }
+
+    int DeviceAccessorImpl::setPromptToneVolume(int32_t volume) {
+        uint32_t tmp = utils::htonl(uint32_t(volume));
+        MsgPtr msg(axdp::MessageBuilder::pack(
+            UniCmd::CommonSetPromptToneVolume, kDefaultDst,
+            (uint8_t *)& tmp, sizeof(uint32_t)
             ));
         return send(msg);
     }

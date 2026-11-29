@@ -135,6 +135,10 @@ namespace axdp {
 
         virtual void onSetComboKey(EnableState result) {}
 
+        virtual void onGetHumanDetectionBlind(int state) {}
+
+        virtual void onSetHumanDetectionBlind(EnableState result) {}
+
         virtual void onGetAutoShutDown(int state) {}
 
         virtual void onSetAutoShutDown(EnableState result) {}
@@ -142,6 +146,10 @@ namespace axdp {
         virtual void onGetTipsStatus(int state) {}
 
         virtual void onSetTipsStatus(EnableState result) {}
+
+        virtual void onGetPromptToneVolume(int32_t volume) {}
+
+        virtual void onSetPromptToneVolume(int32_t result) {}
 
         virtual void onGetDefaultVolume(int angle) {}
 
@@ -440,6 +448,10 @@ namespace axdp {
 
         virtual int setComboKey(EnableState state) = 0;
 
+        virtual int getHumanDetectionBlind() { return -1; }
+
+        virtual int setHumanDetectionBlind(EnableState state) { return -1; }
+
         virtual int getAutoShutDown() = 0;
 
         virtual int setAutoShutDown(int32_t state) = 0;
@@ -447,6 +459,10 @@ namespace axdp {
         virtual int getTipsStatus() = 0;
 
         virtual int setTipsStatus(EnableState state) = 0;
+
+        virtual int getPromptToneVolume() = 0;
+
+        virtual int setPromptToneVolume(int32_t volume) = 0;
 
         virtual int getDefaultVolume() = 0;
 

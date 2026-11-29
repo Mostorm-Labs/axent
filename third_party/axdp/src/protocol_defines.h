@@ -279,6 +279,10 @@ namespace axdp {
         CommonGetWatermark = 0xC020E,
         CommonSetComboKey = 0xC020F,
         CommonGetComboKey = 0xC0210,
+        CommonSetHumanDetectionBlind = 0xC0214,
+        CommonGetHumanDetectionBlind = 0xC0215,
+        CommonSetPromptToneVolume = 0xC0216,
+        CommonGetPromptToneVolume = 0xC0217,
     };
 }
 

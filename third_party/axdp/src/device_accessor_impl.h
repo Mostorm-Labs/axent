@@ -268,6 +268,10 @@ namespace axdp {
 
         int setComboKey(EnableState state)override;
 
+        int getHumanDetectionBlind()override;
+
+        int setHumanDetectionBlind(EnableState state)override;
+
         int getAutoShutDown()override;
 
         int setAutoShutDown(int32_t state)override;
@@ -275,6 +279,10 @@ namespace axdp {
         int getTipsStatus()override;
 
         int setTipsStatus(EnableState state)override;
+
+        int getPromptToneVolume()override;
+
+        int setPromptToneVolume(int32_t volume)override;
 
         int getDefaultVolume()override;
 
