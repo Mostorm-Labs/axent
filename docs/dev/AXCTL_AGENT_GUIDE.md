@@ -21,17 +21,19 @@ axctl --connect ws://127.0.0.1:6061 info endpoint/mock-primary --json
 
 ## 找到设备和可调用的方法
 
-以下命令中的 `<endpoint>` 替换为当前设备清单里的目标 Endpoint，`<method>` 替换为该设备公布的方法全名。
+以下命令中的 `<endpoint>` 替换为当前设备清单里的目标 Endpoint，`<method>` 替换为目标绑定适配器公布的方法全名。
 
 | 命令 | 如何使用输出 |
 | --- | --- |
-| `axctl devices --json` | 读取当前身份可见的设备和 Endpoint，按预期设备身份选择目标。 |
-| `axctl methods <endpoint> --json` | 读取目标当前公布的 capabilities 和方法，核对可用性、作用域与权限。 |
+| `axctl devices --json` | 读取 daemon 后台扫描的最新设备快照，按在线状态和 Endpoint 选择具体实例；多台同款设备可有相同 VID/PID。 |
+| `axctl methods <endpoint> --json` | 读取所选目标绑定的适配器及其候选方法，核对定义来源、作用域与权限。 |
 | `axctl describe <method> --json` | 读取该版本的方法说明、参数和结果 schema、读写副作用及幂等性。 |
 | `axctl info <endpoint> --json` | 对支持标准 `device.getInfo` 的 Endpoint 读取设备信息。结果按该版本的方法 schema 解释。 |
 | `axctl call <endpoint> <method> --params-file <file> --json` | 从 UTF-8 文件读取一个 JSON 参数对象，通过校验后提交。 |
 
 先检查目标的 `methods`，再用 `describe` 确认必填项、类型、枚举和单位。设备重连或切换目标时重新查询能力。若 `device.getInfo` 已公布且参数 schema 接受空对象，将 `{}` 写入 `params.json`，即可执行 `axctl call "$endpoint" device.getInfo --params-file params.json --json`。`$endpoint` 取刚才选定的目标。标准方法与扩展方法均保留目录中的完整名称。
+
+候选方法按适配器确定。AXTP 使用协议注册表，AXDP 使用适配器已接入的 SDK 接口。具体设备可以不支持目录中的某个方法。AXTP 设备答复不支持，或 AXDP SDK 调用报错、未在截止时间内返回所需结果时，对外均为 `not_supported`（设备不支持）。该次结果不应让自动化永久屏蔽同型号设备的这个方法。已下发的写入遇到无回包时，保留结果未知，禁止自动补发。
 
 `--json` 的 stdout 只输出一个 JSON 结果或结构化错误。将 stdout 和 stderr 分开采集，日志和诊断从 stderr 读取。每次单独执行命令会建立一次连接。连续调用可使用长会话。
 

@@ -65,7 +65,9 @@ Normal JSON-RPC control paths must not be used as high-bandwidth media pipes.
 ### Capability Provider
 
 Capability Providers declare additional capabilities, methods, events, and
-requirements. Capability metadata is how hosts perform startup checks,
+requirements. In the planned daemon catalog, a device binding selects an adapter and the adapter supplies candidate methods. AXTP uses the pinned protocol registry and AXDP uses the SDK interfaces mapped by its adapter. A device call can report `not_supported` for a listed method. See the [registration and dispatch design](../superpowers/specs/2026-11-29-unified-protocol-control-design.md).
+
+Capability metadata is how hosts perform startup checks,
 permission checks, conflict checks, and diagnostics.
 
 ## Manifest Shape
