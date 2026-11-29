@@ -13,7 +13,7 @@
 #include "local_control_contract.hpp"
 #include "axent/control/axtp_control_endpoint.hpp"
 #include "axent/host/axent_host.hpp"
-#include "control_operation_internal.hpp"
+#include "axent/core/control_operation_source.hpp"
 
 namespace axent::daemon {
 namespace {
@@ -249,14 +249,8 @@ struct DeviceInfoControl::Impl {
     Impl(AxentHost& host, std::chrono::milliseconds lease_idle, std::string mode)
         : host(host), lease_idle(lease_idle), mode(std::move(mode)) {}
 
-    ControlOperationPtr dispatch(const control::ControlRequest& request)
+    void reconcile_workers_locked(const std::vector<DeviceSnapshot>& devices)
     {
-        if (request.source_endpoint_id.empty() || request.destination_endpoint_id.empty() ||
-            request.params.contains("deviceId") || request.params.contains("serialNumber") ||
-            !control::validate_payload(method, control::PayloadRole::Request, request.params)) {
-            return rejected(ControlStatus::InvalidArgument);
-        }
-        const auto devices = host.discover_devices();
         for (auto it = workers.begin(); it != workers.end();) {
             if (it->second->dormant()) {
                 it = workers.erase(it);
@@ -265,6 +259,18 @@ struct DeviceInfoControl::Impl {
                 ++it;
             }
         }
+    }
+
+    ControlOperationPtr dispatch(const control::ControlRequest& request)
+    {
+        if (request.source_endpoint_id.empty() || request.destination_endpoint_id.empty() ||
+            request.params.contains("deviceId") || request.params.contains("serialNumber") ||
+            !control::validate_payload(method, control::PayloadRole::Request, request.params)) {
+            return rejected(ControlStatus::InvalidArgument);
+        }
+        std::lock_guard lock(workers_mutex);
+        const auto devices = host.discover_devices();
+        reconcile_workers_locked(devices);
         const auto device = std::find_if(devices.begin(), devices.end(), [&](const auto& snapshot) {
             return snapshot.endpoint_id == request.destination_endpoint_id;
         });
@@ -287,6 +293,7 @@ struct DeviceInfoControl::Impl {
     const std::chrono::milliseconds lease_idle;
     const std::string mode;
     WorkActivity activity;
+    std::mutex workers_mutex;
     std::map<std::pair<std::string, std::string>, std::unique_ptr<DeviceWorker>> workers;
     AxtpControlEndpoint endpoint;
     control::RegistrationToken registration;
@@ -327,6 +334,12 @@ bool DeviceInfoControl::start(const std::string& bind_host, std::uint16_t port)
 std::uint16_t DeviceInfoControl::local_port() const
 {
     return impl_->endpoint.local_port();
+}
+
+void DeviceInfoControl::reconcile_devices(const std::vector<DeviceSnapshot>& devices)
+{
+    std::lock_guard lock(impl_->workers_mutex);
+    impl_->reconcile_workers_locked(devices);
 }
 
 bool DeviceInfoControl::has_pending_work() const

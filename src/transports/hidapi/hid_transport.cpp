@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cwchar>
+#include <exception>
 #include <hidapi.h>
 #if defined(_WIN32)
 #ifndef NOMINMAX
@@ -17,6 +18,7 @@ extern "C" {
 #include <limits>
 #include <mutex>
 #include <sstream>
+#include <stdexcept>
 #include <utility>
 #include <vector>
 
@@ -429,16 +431,28 @@ private:
 
 }  // namespace
 
-std::vector<HidDeviceInfo> enumerateHidDevices(std::uint16_t vendorId, std::uint16_t productId) {
+static std::vector<HidDeviceInfo> nativeScanHidDevices(std::uint16_t vendorId, std::uint16_t productId) {
+    // The macOS backend changes its shared IOHIDManager matching dictionary
+    // per enumeration. Keep concurrent scans and the associated error lookup together.
+    static std::mutex enumeration_mutex;
+    std::lock_guard<std::mutex> lock(enumeration_mutex);
     std::vector<HidDeviceInfo> devices;
     std::string initError;
     HidApiReference apiLifetime;
     if (!apiLifetime.acquire(initError)) {
-        return devices;
+        throw std::runtime_error(initError);
     }
 
-    auto* list = hid_enumerate(vendorId, productId);
-    for (auto* item = list; item != nullptr; item = item->next) {
+    std::unique_ptr<hid_device_info, decltype(&hid_free_enumeration)> list(
+        hid_enumerate(vendorId, productId), &hid_free_enumeration);
+    if (!list) {
+        const auto reason = wideToUtf8(hid_error(nullptr));
+        // The pinned HIDAPI backends report empty enumeration via these errors.
+        if (reason == "No HID devices found in the system." ||
+            reason == "No HID devices with requested VID/PID found in the system.") return {};
+        throw std::runtime_error("HID enumeration failed: " + reason);
+    }
+    for (auto* item = list.get(); item != nullptr; item = item->next) {
         HidDeviceInfo info;
         info.path = item->path != nullptr ? item->path : "";
         info.vendorId = item->vendor_id;
@@ -453,8 +467,54 @@ std::vector<HidDeviceInfo> enumerateHidDevices(std::uint16_t vendorId, std::uint
         info.busType = busTypeName(item->bus_type);
         devices.push_back(std::move(info));
     }
-    hid_free_enumeration(list);
     return devices;
+}
+
+struct HidDiscoveryRound::State {
+    Enumerate enumerate;
+    std::vector<HidDeviceInfo> snapshot;
+    std::exception_ptr failure;
+    bool sampled = false;
+};
+
+thread_local HidDiscoveryRound::State* HidDiscoveryRound::current_ = nullptr;
+
+HidDiscoveryRound::HidDiscoveryRound(Enumerate enumerate) : previous_(current_) {
+    if (!current_ || enumerate) {
+        state_ = std::make_unique<State>();
+        state_->enumerate = std::move(enumerate);
+        current_ = state_.get();
+    }
+}
+
+HidDiscoveryRound::~HidDiscoveryRound() { current_ = previous_; }
+
+std::vector<HidDeviceInfo> scanHidDevices(std::uint16_t vendorId, std::uint16_t productId) {
+    auto* round = HidDiscoveryRound::current_;
+    if (!round) return nativeScanHidDevices(vendorId, productId);
+    if (!round->sampled) {
+        round->sampled = true;
+        try {
+            round->snapshot = round->enumerate ? round->enumerate() : nativeScanHidDevices(0, 0);
+        } catch (...) {
+            round->failure = std::current_exception();
+        }
+    }
+    if (round->failure) std::rethrow_exception(round->failure);
+    std::vector<HidDeviceInfo> result;
+    for (const auto& device : round->snapshot) {
+        if ((!vendorId || device.vendorId == vendorId) && (!productId || device.productId == productId))
+            result.push_back(device);
+    }
+    return result;
+}
+
+std::vector<HidDeviceInfo> enumerateHidDevices(std::uint16_t vendorId, std::uint16_t productId) {
+    try {
+        return scanHidDevices(vendorId, productId);
+    } catch (const std::runtime_error&) {
+        return {};
+    }
 }
 
 HidTransport::HidTransport(HidTransportOptions options)

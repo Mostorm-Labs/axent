@@ -5,7 +5,7 @@
 #include <mutex>
 #include <string>
 
-#include "axent/core/adapter.hpp"
+#include "axent/core/adapter_registration.hpp"
 #include "axent/core/flow_control.hpp"
 #include "axent/core/middleware.hpp"
 #include "axent/core/route_manager.hpp"
@@ -17,6 +17,8 @@ public:
     Broker(RouteManager& routes, Middleware& middleware, FlowControl& flow_control);
     ~Broker();
 
+    // Compatibility registration borrows the adapter. Its owner must retain
+    // it until submitted calls and their asynchronous work have finished.
     void register_adapter(Adapter& adapter);
     void unregister_adapter(const std::string& name);
     ControlResult dispatch(const ControlCommand& command);
@@ -35,9 +37,19 @@ private:
     FlowControl& flow_control_;
     struct AsyncState;
     std::shared_ptr<AsyncState> async_state_;
-    // Registered adapters are non-owning and must outlive their broker registration.
+    friend class AxentHost;
+    struct Binding {
+        Adapter* adapter = nullptr;
+        std::shared_ptr<const AdapterRegistration> owner;
+        bool restrict_methods = false;
+        bool available = true;
+        bool allows(const std::string& method) const;
+    };
+    bool register_owned_adapter(const std::string& name, std::shared_ptr<const AdapterRegistration> module,
+                                bool restrict_methods, bool available);
+    Binding binding(const std::string& name) const;
     mutable std::mutex adapters_mutex_;
-    std::map<std::string, Adapter*> adapters_;
+    std::map<std::string, Binding> adapters_;
 };
 
 } // namespace axent

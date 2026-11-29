@@ -6,7 +6,8 @@ Touch/Mouse samples and private AXTP framing adapters for product hosts.
 Axent is a device-control runtime core with a stable extension and host model.
 It exposes AXTP-oriented control surfaces, manages device sessions, and routes
 device commands through adapters. The current host supports mock devices and a
-real AXTP HID path. AXDP and TEA integration into the host is planned.
+real AXTP HID path. The daemon can discover AXDP USB devices using a deployment
+catalog. Real AXDP SDK control and TEA integration are planned.
 
 Architecture guardrails:
 
@@ -52,6 +53,36 @@ For wire examples, module boundaries and delivery milestones, see the
 [unified control design](docs/superpowers/specs/2026-11-29-unified-protocol-control-design.md),
 [implementation plan](docs/superpowers/plans/2026-11-29-axctl-device-control.md) and
 [axctl agent guide](docs/dev/AXCTL_AGENT_GUIDE.md).
+
+### Configure background device discovery
+
+A running daemon scans enabled adapters at startup and every two seconds by
+default, including when there are no connected clients. On macOS, USB attach
+and removal notifications also wake the scanner. Windows and Linux use the
+configured interval. Set the interval and
+enable the AXDP USB adapter in a deployment file:
+
+```toml
+[discovery]
+scan_interval_ms = 2000
+
+[discovery.axdp]
+devices_csv = "catalogs/axdp/devices.csv"
+```
+
+Start the daemon with `axentd --foreground --control axtp-ws --axtp-real --config <file>`.
+The CSV path is relative to the config file. For an on-demand deployment, set
+`AXENT_DISCOVERY_CONFIG` to the absolute config path in the calling process's
+environment. An explicit `--config` takes precedence. Restart the daemon to
+apply a new interval or catalog path. Replacing the CSV contents at that path
+takes effect on the next successful scan.
+
+Supply a supported-device CSV with decimal `vendorId` and `productId` columns.
+Additional columns and duplicate ID pairs are accepted. The pair `-1,-1` is a
+placeholder. A matching HID descriptor identifies an AXDP candidate. Device
+calls require a registered SDK binding. Scanning does not acquire a device
+control session or extend an on-demand daemon's idle grace. A failed scan keeps
+the last successful inventory and logs the affected adapter and its recovery.
 
 ### Try the read-only client
 

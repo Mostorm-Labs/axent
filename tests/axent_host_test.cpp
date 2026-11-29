@@ -393,6 +393,8 @@ public:
             return {device("device-a"), device("device-b")};
         case 2:
             return {device("device-b"), device("device-c")};
+        case 4:
+            throw std::runtime_error("USB scan temporarily unavailable");
         default:
             return {device("device-a"), device("device-b"), device("device-c")};
         }
@@ -957,8 +959,37 @@ private:
 
 } // namespace
 
+void check_axtp_registry_and_scan_failure()
+{
+    axent::AxentHost host;
+    axent::AxentHostOptions options;
+    options.enable_mock_adapter = false;
+    options.enable_axtp_adapter = true;
+    int scans = 0;
+    axent::transport::HidDiscoveryRound round([&]() -> std::vector<axent::transport::HidDeviceInfo> {
+        ++scans;
+        throw std::runtime_error("native USB enumerator unavailable");
+    });
+    require(host.start(std::move(options)), "Host should run when device enumeration fails");
+    const auto errors = host.discovery_errors();
+    require(scans == 1 && errors.count("axtp") == 1 && errors.at("axtp") == "native USB enumerator unavailable",
+            "the physical AXTP adapter must surface the transport scan error");
+    const auto adapters = host.registered_adapters();
+    require(adapters.size() == 1 && adapters.front().scan_stale, "AXTP registration remains visible");
+    const auto& methods = adapters.front().methods;
+    const auto info = std::find_if(methods.begin(), methods.end(),
+                                   [](const auto& entry) { return entry.name == "device.getInfo"; });
+    require(info != methods.end() && info->protocol_id == 0x0101 &&
+            info->request_schema == "GetDeviceInfoParams" && info->response_schema == "DeviceInfo",
+            "registry-derived AXTP method/schema");
+    require(std::none_of(methods.begin(), methods.end(), [](const auto& entry) {
+        return entry.name.rfind("cast.", 0) == 0;
+    }), "HID device catalog should omit receiver-product handlers");
+}
+
 int main()
 {
+    check_axtp_registry_and_scan_failure();
     axent::AxentHost host;
     axent::SessionAcquireRequest stopped_request;
     stopped_request.client_id = "stopped-client";
@@ -1018,6 +1049,11 @@ int main()
     const auto restored = inventory_host.refresh_devices();
     require(find_inventory_device(restored, "device-a").endpoint_id == "ep-device-a",
             "reappearance must preserve the stable Endpoint");
+
+    const auto failed_scan = inventory_host.refresh_devices();
+    require(find_inventory_device(failed_scan, "device-a").connection.online &&
+            find_inventory_device(failed_scan, "device-c").connection.online,
+            "failed scan must preserve last complete inventory");
 
     inventory_host.stop();
     const auto discovery_count_before_stopped_refresh = *inventory_discovery_count;

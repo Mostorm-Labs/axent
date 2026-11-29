@@ -1,5 +1,6 @@
 #include "axent/core/broker.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <exception>
 #include <mutex>
@@ -85,14 +86,42 @@ Broker::~Broker()
 
 void Broker::register_adapter(Adapter& adapter)
 {
+    const auto name = adapter.metadata().name;
     std::lock_guard<std::mutex> lock(adapters_mutex_);
-    adapters_[adapter.metadata().name] = &adapter;
+    if (const auto existing = adapters_.find(name); existing != adapters_.end() && existing->second.restrict_methods) {
+        throw std::logic_error("adapter name is owned by the Host");
+    }
+    adapters_[name] = {&adapter, {}, false};
 }
 
 void Broker::unregister_adapter(const std::string& name)
 {
     std::lock_guard<std::mutex> lock(adapters_mutex_);
+    const auto found = adapters_.find(name);
+    if (found != adapters_.end() && found->second.restrict_methods) {
+        throw std::logic_error("owned adapters are retired with their Host");
+    }
     adapters_.erase(name);
+}
+
+bool Broker::register_owned_adapter(const std::string& name, std::shared_ptr<const AdapterRegistration> module,
+                                    bool restrict_methods, bool available)
+{
+    std::lock_guard lock(adapters_mutex_);
+    return adapters_.emplace(name, Binding{module->adapter.get(), std::move(module), restrict_methods, available}).second;
+}
+
+Broker::Binding Broker::binding(const std::string& name) const
+{
+    std::lock_guard lock(adapters_mutex_);
+    const auto found = adapters_.find(name);
+    return found == adapters_.end() ? Binding{} : found->second;
+}
+
+bool Broker::Binding::allows(const std::string& method) const
+{
+    return !restrict_methods || std::any_of(owner->methods.begin(), owner->methods.end(),
+                                            [&](const auto& candidate) { return candidate.name == method; });
 }
 
 std::string Broker::route_key(const ControlCommand& command) const
@@ -141,18 +170,14 @@ ControlResult Broker::dispatch(const ControlCommand& command)
                 result = {route.failure_status, {{"error", route.failure_message}}};
             } else {
                 const auto routed = make_adapter_request(command, *route.target);
-                Adapter* adapter = nullptr;
-                {
-                    std::lock_guard<std::mutex> lock(adapters_mutex_);
-                    const auto found = adapters_.find(route.target->adapter);
-                    if (found != adapters_.end()) {
-                        adapter = found->second;
-                    }
-                }
-                if (adapter == nullptr) {
+                const auto selected = binding(route.target->adapter);
+                auto* adapter = selected.adapter;
+                if (adapter == nullptr || !selected.available) {
                     result = {ControlStatus::Unavailable,
                               {{"error", "adapter unavailable"}}};
-                } else if (command.method == "firmware.update") {
+                } else if (!selected.allows(command.method)) {
+                    result = {ControlStatus::NotSupported, {{"error", "method not registered for adapter"}}};
+                } else if (!selected.restrict_methods && command.method == "firmware.update") {
                     if (!command.params.is_object() ||
                         !command.params.contains("file") ||
                         !command.params.at("file").is_string()) {
@@ -191,6 +216,7 @@ ControlOperationPtr Broker::dispatch_async(
     middleware_.before_dispatch(command);
 
     ControlOperationPtr operation;
+    Binding selected;
     try {
         if (flow_control_.snapshot().paused) {
             flow_control_.record_drop();
@@ -214,19 +240,16 @@ ControlOperationPtr Broker::dispatch_async(
                     {route.failure_status, {{"error", route.failure_message}}});
             } else {
                 const auto routed = make_adapter_request(command, *route.target);
-                Adapter* adapter = nullptr;
-                {
-                    std::lock_guard<std::mutex> lock(adapters_mutex_);
-                    const auto found = adapters_.find(route.target->adapter);
-                    if (found != adapters_.end()) {
-                        adapter = found->second;
-                    }
-                }
-                if (adapter == nullptr) {
+                selected = binding(route.target->adapter);
+                auto* adapter = selected.adapter;
+                if (adapter == nullptr || !selected.available) {
                     operation = make_completed_control_operation(
                         {ControlStatus::Unavailable,
                          {{"error", "adapter unavailable"}}});
-                } else if (command.method == "firmware.update") {
+                } else if (!selected.allows(command.method)) {
+                    operation = make_completed_control_operation(
+                        {ControlStatus::NotSupported, {{"error", "method not registered for adapter"}}});
+                } else if (!selected.restrict_methods && command.method == "firmware.update") {
                     if (!command.params.is_object() || !command.params.contains("file")
                         || !command.params.at("file").is_string()) {
                         operation = make_completed_control_operation(
@@ -261,7 +284,8 @@ ControlOperationPtr Broker::dispatch_async(
     const auto async_state = async_state_;
     ControlOperationSource::observe(
         operation,
-        [async_state, command](const ControlResult& result) {
+        [async_state, command, owner = std::move(selected.owner)](const ControlResult& result) {
+            (void)owner; // Pin the registered module through asynchronous completion.
             std::lock_guard<std::mutex> lock(async_state->mutex);
             if (async_state->middleware != nullptr) {
                 async_state->middleware->after_dispatch(command, result);

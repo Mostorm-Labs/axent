@@ -261,6 +261,9 @@ if(TARGET axent::transport_websocket_ix)
     )
     axent_enable_warnings(axent_websocket_control)
 
+    if(TARGET axent::transport_hidapi)
+        add_subdirectory(adapters/axdp)
+    endif()
     add_subdirectory(apps/axentd)
 endif()
 
@@ -347,6 +350,11 @@ if(AXENT_BUILD_TESTING)
     target_link_libraries(maintenance_lease_test PRIVATE axent::libaxent)
     axent_enable_warnings(maintenance_lease_test)
     add_test(NAME maintenance_lease_test COMMAND maintenance_lease_test)
+
+    add_executable(adapter_registration_test tests/adapter_registration_test.cpp)
+    target_link_libraries(adapter_registration_test PRIVATE axent::libaxent)
+    axent_enable_warnings(adapter_registration_test)
+    add_test(NAME adapter_registration_test COMMAND adapter_registration_test)
 
     add_executable(manager_registry_test tests/manager_registry_test.cpp)
     target_link_libraries(manager_registry_test PRIVATE axent::libaxent)

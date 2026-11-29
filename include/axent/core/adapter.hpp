@@ -27,6 +27,8 @@ public:
 
     virtual AdapterMetadata metadata() const = 0;
     virtual std::vector<Capability> capabilities() const = 0;
+    // Return a complete snapshot for this adapter. Throw on scan failure;
+    // an empty successful result retires all of its previously seen devices.
     virtual std::vector<DeviceSnapshot> discover() = 0;
     virtual ControlResult call(const std::string& device_id, const std::string& method, const nlohmann::json& params) = 0;
     virtual ControlResult call(const AdapterControlRequest& request)

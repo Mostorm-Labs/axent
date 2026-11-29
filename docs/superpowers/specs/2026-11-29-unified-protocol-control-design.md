@@ -114,7 +114,7 @@ axentd 在启动时做首次扫描，随后在整个运行期间持续发现设�
 
 AXDP 模块通过部署配置读取 CSV 支持名单，在内存中按数值 `(VID, PID)` 建索引。文件路径随模块或部署提供。已核对的格式参考是 NearSync `fa23df8` 的 `config/devices.csv`：匹配列为十进制 `vendorId`、`productId`，例如 A20 为 `8137,33387`（`0x1FC9,0x826B`）；当前 Axent 的 AXDP 供应商快照未附该 CSV。NearSync 各版本的附加列会变化，读取时按列名而非列位置识别必需字段。参考文件含跨品牌重复的 VID/PID，以及 `-1,-1` 占位行。忽略占位行，按 ID 对去重匹配；同一对 ID 存在多份型号描述时，保留候选或使用部署指定的品牌配置。CSV 中的产品 UI 列不参与方法注册。
 
-拟议配置示例，路径相对于部署配置目录解析：
+部署配置由 `axentd --config <file>` 读取。按需启动可以在父进程设置绝对路径 `AXENT_DISCOVERY_CONFIG`。CSV 路径相对于配置文件所在目录解析。
 
 ```toml
 [discovery]
@@ -128,7 +128,7 @@ devices_csv = "catalogs/axdp/devices.csv"
 2. **识别实例。** VID/PID 表明这类产品可作为 AXDP 候选。两台同款设备必须分别列出；优先用设备序列号或经核实的持久标识区分，没有可靠标识时只在本次连接内寻址。复合设备可以同时公布 AXDP、AXTP、UVC 或 UAC 绑定，按各适配器自己的接口证据确认。匹配 CSV 不代表设备已实现 AXDP 的每个函数。
 3. **更新清单。** 完整扫描成功后按适配器对比上一份快照，原子发布新增、更新及离线绑定。重复扫描不重复注册。拔出时退役对应绑定及旧会话；同设备的其他在线接口仍可用。枚举失败与成功枚举到零台设备分别处理：失败时保留上次快照并标示陈旧，成功扫空才将缺失绑定标为离线。读 `devices` 使用最新快照。配置或名单更新在完整校验后替换上一份有效索引。
 
-当前 `discover_devices()` 读取 Host 快照，`refresh_devices()` 的刷新路径集中在 AXTP。以上是接入 AXDP 和其他已注册发现源时的目标行为。[现有 Host 刷新路径](../../../src/host/axent_host.cpp)
+D0 中，`discover_devices()` 读取缓存，`refresh_devices()` 触发发现源枚举。每个适配器单独发布本轮结果。枚举出错时，`discovery_errors()` 给出陈旧快照的适配器名和错误原因；错误状态变化和恢复写入 daemon 日志。macOS 通过 IOKit 插拔通知提前唤醒扫描，Windows 和 Linux 使用定时扫描。内置 mock 在启动时登记。部署配置在进程启动时读取，已配置的 CSV 可原位替换。设备拔插之间至少须有一次成功扫描才能观察到断开。
 
 ### 注册与调用
 
@@ -152,7 +152,7 @@ axentd 装配已启用的适配器，取得版本化的方法描述与调用入�
 
 “设备不支持”使用已有 AXTP 响应码 `0x0003`，CLI 机器码为 `not_supported`。它描述本次对外结果。AXDP 写入已下发但没有确认时，客户端应保留“是否已生效未知”，禁止自动重发或换协议再写。一次无回包不能作为永久删除方法的依据。示例：读取提示音量时，适配器调用 `getPromptToneVolume()`，收到 `onGetPromptToneVolume(0)` 即成功返回零；SDK 报错或回调超时均返回 `not_supported`。[AXDP SDK 接口](../../../third_party/axdp/include/axdp_api.h)
 
-**现有实现的接入点。** 当前 Host 单独装配 mock 与 AXTP，Broker 按适配器名保存非拥有指针。实现时给新注册路径增加实例所有权或明确生命周期的注册句柄；目录查询和实际分发使用同一份注册数据。保留嵌入式宿主的现有装配接口。在 AXTP 端点启动前登记可对外开放的标准方法，复用通用转发 handler；新增宿主目录或非标准扩展调用使用明确注册的私有入口，避免每发现一台设备都要重启 WS 监听。[Host 装配](../../../src/host/axent_host.cpp) · [Broker 的注册接口](../../../include/axent/core/broker.hpp) · [AXTP 端点注册约束](../../../src/control/axtp_control_endpoint.cpp)
+**D0 实现入口。** 独立模块以 `AdapterRegistration` 提供适配器实例、版本和方法描述。运行中的 `AxentHost::register_adapter()` 接受注册并触发首扫。宿主可用 `registered_adapters()` 检查已安装模块和 `binding_source`（例如 `usb_vid_pid_catalog`），用 `candidate_methods(endpoint)` 读取当前绑定的候选，设备真实响应决定调用结果。AXTP 描述中的参数和结果 schema 名引用固定版本的 registry。AXDP 生产工厂当前提供 USB 发现；带 SDK 操作的测试后端用于验证返回语义，真实 SDK 操作留在 E。随后阶段 D 会将设备与方法查询通过 AXTP 发布给客户端。[公共注册契约](../../../include/axent/core/adapter_registration.hpp) · [Host 接口](../../../include/axent/host/axent_host.hpp) · [AXDP 模块](../../../adapters/axdp)
 
 ## 面向 Codex 的交付
 

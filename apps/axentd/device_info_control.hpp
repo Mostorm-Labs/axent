@@ -4,9 +4,11 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace axent {
 class AxentHost;
+struct DeviceSnapshot;
 
 namespace daemon {
 
@@ -20,6 +22,7 @@ public:
     bool start(const std::string& bind_host, std::uint16_t port);
     std::uint16_t local_port() const;
     bool has_pending_work() const;
+    void reconcile_devices(const std::vector<DeviceSnapshot>& devices);
     bool close_admission_if_idle(std::chrono::milliseconds grace);
 
 private:

@@ -20,6 +20,33 @@ Examples:
 Adapters own protocol mapping and protocol SDK usage. They must not add product
 workflow policy to Core.
 
+A deployment can link its own adapter module into a host. After `host.start()`,
+register the adapter instance, the contract version and its implemented methods.
+For example, a module whose `Adapter` implements `meter.read` can register it as follows:
+
+```cpp
+axent::AdapterRegistration module;
+module.adapter = meter;
+module.version = "1";
+module.binding_source = "adapter_report";
+module.methods.push_back({"meter.read", std::nullopt, "Empty", "Reading", "reply"});
+std::string error;
+if (!host.register_adapter(std::move(module), error)) {
+    throw std::runtime_error(error);
+}
+```
+
+The Host owns the registration and performs an initial discovery. The schema
+names refer to definitions distributed with that module version. Each
+`Adapter::discover()` returns the complete set of bindings that the module
+observes. Returning an empty vector takes its previous bindings offline.
+Throwing marks the previous snapshot stale until a scan succeeds.
+`host.registered_adapters()` exposes discovery status and binding source.
+`host.candidate_methods(endpoint)` selects the bound adapter's methods. A
+device can decline a candidate at call time. The CLI-facing directory is
+scheduled for stage D. [Registration contract](../../include/axent/core/adapter_registration.hpp)
+· [Executable example](../../tests/adapter_registration_test.cpp)
+
 ### Product Extension
 
 Product Extensions register product-level methods and events with a host or
@@ -65,7 +92,7 @@ Normal JSON-RPC control paths must not be used as high-bandwidth media pipes.
 ### Capability Provider
 
 Capability Providers declare additional capabilities, methods, events, and
-requirements. In the planned daemon catalog, a device binding selects an adapter and the adapter supplies candidate methods. AXTP uses the pinned protocol registry and AXDP uses the SDK interfaces mapped by its adapter. A device call can report `not_supported` for a listed method. See the [registration and dispatch design](../superpowers/specs/2026-11-29-unified-protocol-control-design.md).
+requirements. In the Host catalog, a device binding selects an adapter and the adapter supplies candidate methods. AXTP imports its physical-device domains from the pinned protocol registry. AXDP advertises the SDK functions bound by the deployment. The current USB discovery factory supplies no SDK operations. A device call can report `not_supported` for a listed method. See the [registration and dispatch design](../superpowers/specs/2026-11-29-unified-protocol-control-design.md).
 
 Capability metadata is how hosts perform startup checks,
 permission checks, conflict checks, and diagnostics.

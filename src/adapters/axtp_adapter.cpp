@@ -24,6 +24,7 @@
 
 #include "axtp_runtime.hpp"
 #include "axtp_sdk.hpp"
+#include "core/protocol/generated/axtp_method_registry_generated.h"
 #include "hidapi/hid_transport.hpp"
 
 namespace axent {
@@ -1321,6 +1322,25 @@ detail::AxtpDiscoveryProjection detail::project_hid_devices(
     return projection;
 }
 
+const std::vector<AdapterMethod>& axtp_device_methods()
+{
+    static const auto catalog = [] {
+        // Select the physical-device forwarding domains from the pinned wire
+        // registry. Receiver-product and software-host routes have other owners.
+        const std::set<std::string_view> device_domains{
+            "device", "firmware", "stream", "video", "audio", "input", "network", "sport"};
+        std::vector<AdapterMethod> methods;
+        for (const auto& method : axtp::kMethodRegistry) {
+            if (device_domains.count(method.domain)) {
+                methods.push_back({method.name, method.id, method.request_schema,
+                                   method.response_schema, "rpc_response"});
+            }
+        }
+        return methods;
+    }();
+    return catalog;
+}
+
 AdapterMetadata AxtpAdapter::metadata() const
 {
     return {"axtp", "AXTP Runtime Adapter", true, ""};
@@ -1354,7 +1374,7 @@ std::vector<DeviceSnapshot> AxtpAdapter::discover()
 
 #if AXENT_HAS_AXTP_HID_TRANSPORT
     const auto injected=runtime_->factory->discovery_override();
-    const auto hid_devices = injected?*injected:axent::transport::enumerateHidDevices(
+    const auto hid_devices = injected?*injected:axent::transport::scanHidDevices(
         selector.vendor_id, selector.product_id);
     auto projection = detail::project_hid_devices(
         selector, hid_devices, config_.endpoint_delivery_mode);

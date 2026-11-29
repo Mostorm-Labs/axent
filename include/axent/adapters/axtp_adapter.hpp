@@ -15,7 +15,7 @@
 #include <utility>
 #include <vector>
 
-#include "axent/core/adapter.hpp"
+#include "axent/core/adapter_registration.hpp"
 #include "axent/input/input_route.hpp"
 #include "axent/media/media_frame.hpp"
 #include "axent/media/media_stream.hpp"
@@ -430,5 +430,7 @@ private:
     std::string last_session_recovery_reason_;
     std::atomic<std::uint64_t> recovery_generation_{0};
 };
+
+const std::vector<AdapterMethod>& axtp_device_methods();
 
 } // namespace axent

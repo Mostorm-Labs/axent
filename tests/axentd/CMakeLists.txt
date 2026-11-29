@@ -1,4 +1,11 @@
 find_program(AXENT_NODE_EXECUTABLE node)
+add_executable(axentd_discovery_scheduler_test discovery_scheduler_test.cpp)
+target_link_libraries(axentd_discovery_scheduler_test PRIVATE axentd_discovery)
+axent_enable_warnings(axentd_discovery_scheduler_test)
+add_test(NAME axentd_discovery_scheduler_test
+    COMMAND axentd_discovery_scheduler_test "${CMAKE_CURRENT_BINARY_DIR}/discovery-config-test")
+set_tests_properties(axentd_discovery_scheduler_test PROPERTIES TIMEOUT 15)
+
 if(AXENT_NODE_EXECUTABLE)
     execute_process(
         COMMAND "${AXENT_NODE_EXECUTABLE}" -p "typeof WebSocket"
@@ -29,4 +36,22 @@ if(TARGET axent::client AND TARGET axent::axtp_adapter_test_support)
     axent_enable_warnings(axentd_session_cache_test)
     add_test(NAME axentd_session_cache_test COMMAND axentd_session_cache_test)
     set_tests_properties(axentd_session_cache_test PROPERTIES TIMEOUT 40)
+endif()
+
+if(TARGET axent::axdp_usb)
+    add_executable(axentd_discovery_usb_test discovery_usb_test.cpp)
+    target_link_libraries(axentd_discovery_usb_test PRIVATE
+        axentd_discovery axent::axdp_usb axent::transport_hidapi)
+    axent_enable_warnings(axentd_discovery_usb_test)
+    add_test(NAME axentd_discovery_usb_test
+        COMMAND axentd_discovery_usb_test "${CMAKE_CURRENT_BINARY_DIR}/discovery-usb-test.csv")
+    set_tests_properties(axentd_discovery_usb_test PROPERTIES TIMEOUT 15)
+
+    find_package(Python3 QUIET COMPONENTS Interpreter)
+    if(Python3_Interpreter_FOUND)
+        add_test(NAME axentd_discovery_process
+            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/discovery_process_test.py"
+                    "$<TARGET_FILE:axentd>")
+        set_tests_properties(axentd_discovery_process PROPERTIES TIMEOUT 30)
+    endif()
 endif()

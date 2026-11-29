@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -25,7 +26,7 @@ void require(bool condition, const char* message)
 
 struct Counters {
     std::atomic<unsigned> opens{0}, closes{0}, identifies{0}, reads{0};
-    std::atomic<bool> hold_reply{false}, waiting_for_reply{false};
+    std::atomic<bool> hold_reply{false}, waiting_for_reply{false}, reject_info{false};
     std::promise<void> release_reply;
 };
 
@@ -87,7 +88,8 @@ private:
                 {"identity", {{"deviceId", serial_}}},
                 {"product", {{"productType", "unknown"}, {"model", "fixture"}}}}.dump();
             rpc.op = axtp::RpcOp::RequestResponse;
-            rpc.statusCode = axtp::ErrorCode::Success;
+            rpc.statusCode = counts_.reject_info ? axtp::ErrorCode::RpcMethodNotSupported
+                                                 : axtp::ErrorCode::Success;
             rpc.body.assign(info.begin(), info.end());
             peer.sendRpc(std::move(rpc));
         }
@@ -182,12 +184,30 @@ void run()
     auto removed = snapshot("LEFT");
     removed.connection.online = false;
     host.upsert_device(removed);
-    require(!right_client.device_info("endpoint/LEFT", 2s).ok(), "offline binding accepted");
+    // Discovery must retire the old generation even with no intervening client request.
+    server.reconcile_devices(host.discover_devices());
     host.upsert_device(snapshot("LEFT"));
     left.release_reply.set_value();
     require(!old.get().ok(), "a late response from the observed offline binding must be retired");
     require(left_b.device_info("endpoint/LEFT", 2s).ok(), "reconnected binding must reopen");
     require(left.opens == 3 && left.identifies == 3, "reconnected binding reused a stale handle");
+
+    // Both bindings inherit the same adapter catalog. One physical device can
+    // independently decline a registered AXTP method without changing that catalog.
+    auto offers_info = [&](const std::string& endpoint) {
+        const auto methods = host.candidate_methods(endpoint);
+        return std::any_of(methods.begin(), methods.end(),
+                           [](const auto& value) { return value.name == "device.getInfo"; });
+    };
+    require(offers_info("endpoint/LEFT") && offers_info("endpoint/RIGHT"), "missing AXTP candidate");
+    right.reject_info = true;
+    const auto previous = right.reads.load();
+    auto rejected = right_client.device_info("endpoint/RIGHT", 2s);
+    require(rejected.code == "not_supported" && right.reads == previous + 1,
+            "device refusal must be forwarded without retry");
+    require(offers_info("endpoint/RIGHT") && left_a.device_info("endpoint/LEFT", 2s).ok(),
+            "a device refusal must preserve candidates and the other binding");
+
 
 }
 } // namespace

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "hidapi/hid_discovery_round.hpp"
+
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -45,20 +47,6 @@ struct HidReportTrace {
     std::uint8_t expectedReportId = 0;
     std::uint32_t timeoutMs = 0;
     std::string message;
-};
-
-struct HidDeviceInfo {
-    std::string path;
-    std::uint16_t vendorId = 0;
-    std::uint16_t productId = 0;
-    std::uint16_t releaseNumber = 0;
-    std::string serialNumber;
-    std::string manufacturer;
-    std::string product;
-    std::uint16_t usagePage = 0;
-    std::uint16_t usage = 0;
-    int interfaceNumber = -1;
-    std::string busType;
 };
 
 struct HidTransportStats {

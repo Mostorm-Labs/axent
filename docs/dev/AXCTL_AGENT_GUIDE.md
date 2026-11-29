@@ -17,6 +17,24 @@ axentd --foreground --control axtp-ws --bind 127.0.0.1 --port 6061 --session-idl
 axctl --connect ws://127.0.0.1:6061 info endpoint/mock-primary --json
 ```
 
+### 配置上位机的设备扫描
+
+`axentd` 启动时扫描一次，此后按部署配置的间隔继续扫描，默认 2000 毫秒。macOS 的 USB 插入和移除通知还会提前唤醒扫描，Windows 和 Linux 通过定时扫描发现变化。按需启动时可在调用 `axctl` 前设置 `AXENT_DISCOVERY_CONFIG` 为配置文件的绝对路径。使用已运行的服务时，由服务进程的配置决定扫描行为。手动部署可执行：
+
+```sh
+axentd --foreground --control axtp-ws --axtp-real --config /path/to/axent.toml
+```
+
+```toml
+[discovery]
+scan_interval_ms = 2000
+
+[discovery.axdp]
+devices_csv = "catalogs/axdp/devices.csv"
+```
+
+CSV 路径相对于 TOML 文件，列名为 `vendorId`、`productId`，值使用十进制。部署方提供对应设备的名单。扫描失败时沿用上次成功的设备清单，日志会记录适配器错误及恢复。看到设备只表示找到了匹配接口。当前发行配置支持 AXDP 发现，AXDP 真机读写安排在阶段 E。设备侧明确拒绝已注册的 AXTP 方法时，调用结果为 `not_supported`。
+
 **后续随包契约。** 以下设计中的设备与方法枚举、通用调用、远程授权及 JSONL 会话待实现。部署时应记录程序、CLI 契约及 AXTP registry 的版本。
 
 ## 找到设备和可调用的方法

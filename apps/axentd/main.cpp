@@ -3,7 +3,12 @@
 #include <chrono>
 #include <csignal>
 #include <cstdint>
+#include <cstdlib>
+#include <filesystem>
+#include <map>
+#include <optional>
 #include <iostream>
+#include <stdexcept>
 #include <string_view>
 #include <thread>
 #include <vector>
@@ -19,6 +24,12 @@
 #endif
 
 #include "device_info_control.hpp"
+#include "discovery.hpp"
+#include "usb_discovery_watcher.hpp"
+#ifdef AXENTD_HAS_AXDP_USB
+#include "axent/adapters/axdp_usb.hpp"
+#include "hidapi/hid_discovery_round.hpp"
+#endif
 
 #include "axent/cli/options.hpp"
 #include "axent/control/control_plane.hpp"
@@ -53,6 +64,7 @@ axent::LogConfig make_log_config(const axent::AxentdCliOptions& options)
 }
 
 struct DeviceControlOptions {
+    std::filesystem::path config_file;
     bool axtp_ws = false;
     bool on_demand = false;
     bool system_service = false;
@@ -98,6 +110,13 @@ axent::CliParseResult<axent::AxentdCliOptions> parse_options(int argc, char** ar
     };
     for (int i = 1; i < argc; ++i) {
         const std::string_view token = argv[i];
+        if (token == "--config") {
+            if (!control.config_file.empty() || ++i == argc || !argv[i][0]) {
+                return error("expected one path for --config");
+            }
+            control.config_file = argv[i];
+            continue;
+        }
         if (token == "--control") {
             if (control.axtp_ws || i + 1 >= argc || std::string_view(argv[i + 1]) != "axtp-ws") {
                 return error("expected --control axtp-ws exactly once");
@@ -144,7 +163,7 @@ axent::CliParseResult<axent::AxentdCliOptions> parse_options(int argc, char** ar
         if (control.on_demand || control.system_service || explicit_idle || explicit_session_idle) {
             return error("device service options require --control axtp-ws");
         }
-        return axent::parse_axentd_cli(argc, argv);
+        return axent::parse_axentd_cli(static_cast<int>(arguments.size()), arguments.data());
     }
     auto parsed = axent::parse_axentd_cli(static_cast<int>(arguments.size()), arguments.data());
     if (parsed.status == axent::CliParseStatus::Ok) {
@@ -170,11 +189,66 @@ axent::CliParseResult<axent::AxentdCliOptions> parse_options(int argc, char** ar
 std::string usage()
 {
     return axent::axentd_usage() +
+        "  --config <file>          Load daemon discovery settings (TOML)\n"
         "  --control axtp-ws        Serve AXTP on loopback (default port 6061, 0 for automatic)\n"
         "  --on-demand              Exit after all clients and work have been idle\n"
         "  --system-service         Run until stopped by the service manager\n"
         "  --idle-timeout-ms <ms>   On-demand process idle grace (default 60000)\n"
         "  --session-idle-ms <ms>   Retain idle device sessions for this long (default 30000)\n";
+}
+
+axent::daemon::DiscoveryConfig discovery_config(std::filesystem::path file)
+{
+    if (file.empty()) {
+        const char* configured = std::getenv("AXENT_DISCOVERY_CONFIG");
+        if (!configured || !*configured) return {};
+        file = configured;
+        if (!file.is_absolute()) {
+            throw std::runtime_error("AXENT_DISCOVERY_CONFIG requires an absolute path");
+        }
+    }
+    return axent::daemon::load_discovery_config(file);
+}
+
+// When both protocols use HID, one discovery round supplies the same USB
+// descriptor snapshot to both adapters. Other threads retain their own I/O.
+class DeviceScan {
+public:
+    explicit DeviceScan(bool share_hid)
+    {
+#ifdef AXENTD_HAS_AXDP_USB
+        if (share_hid) hid_round_.emplace();
+#else
+        (void)share_hid;
+#endif
+    }
+private:
+#ifdef AXENTD_HAS_AXDP_USB
+    std::optional<axent::transport::HidDiscoveryRound> hid_round_;
+#endif
+};
+
+// Report transitions so a persistently unavailable USB bus or catalog produces
+// one actionable diagnostic, even on a service with no connected clients.
+void log_discovery_errors(const std::map<std::string, std::string>& errors,
+                          std::map<std::string, std::string>& previous, axent::Logger& logger)
+{
+    if (errors == previous) return;
+    for (const auto& [name, error] : errors) {
+        const auto old = previous.find(name);
+        if (old == previous.end() || old->second != error) {
+            logger.write(axent::LogLevel::Warn, axent::LogCategory::Adapter, "adapter discovery failed",
+                         {{"adapter", name}, {"error", error}});
+        }
+    }
+    for (const auto& entry : previous) {
+        if (!errors.count(entry.first)) {
+            logger.write(axent::LogLevel::Info, axent::LogCategory::Adapter, "adapter discovery recovered",
+                         {{"adapter", entry.first}});
+        }
+    }
+    previous = errors;
+    logger.flush();
 }
 
 } // namespace
@@ -196,6 +270,13 @@ int main(int argc, char** argv)
     if (parsed.status == axent::CliParseStatus::Version) {
         print_product_version(std::cout);
         return 0;
+    }
+    axent::daemon::DiscoveryConfig discovery;
+    try {
+        discovery = discovery_config(control.config_file);
+    } catch (const std::exception& e) {
+        std::cerr << e.what() << '\n';
+        return 1;
     }
 #ifdef _WIN32
     EndpointInstance endpoint_instance;
@@ -232,11 +313,29 @@ int main(int argc, char** argv)
                        {"hid_usage_page", host_options.axtp.selector.usage_page},
                        {"hid_usage", host_options.axtp.selector.usage},
                        {"hid_report_id", host_options.axtp.selector.report_id}});
-    if (!host.start(host_options)) {
-        logger.write(axent::LogLevel::Error, axent::LogCategory::Daemon, "failed to start axent host");
-        std::cerr << "failed to start axent host\n";
-        return 2;
+    const bool share_hid = host_options.enable_axtp_adapter && !discovery.axdp_devices_csv.empty();
+    {
+        DeviceScan scan(share_hid);
+        if (!host.start(host_options)) {
+            logger.write(axent::LogLevel::Error, axent::LogCategory::Daemon, "failed to start axent host");
+            std::cerr << "failed to start axent host\n";
+            return 2;
+        }
+        if (!discovery.axdp_devices_csv.empty()) {
+#ifdef AXENTD_HAS_AXDP_USB
+            std::string error;
+            if (!host.register_adapter(axent::make_axdp_usb_registration(discovery.axdp_devices_csv), error)) {
+                std::cerr << "failed to register AXDP adapter: " << error << '\n';
+                return 2;
+            }
+#else
+            std::cerr << "AXDP USB discovery requires a daemon built with HID support\n";
+            return 1;
+#endif
+        }
     }
+    std::map<std::string, std::string> scan_errors;
+    log_discovery_errors(host.discovery_errors(), scan_errors, logger);
     logger.checkpoint("host started");
 
     axent::ControlPlane control_plane(host.broker());
@@ -270,6 +369,14 @@ int main(int argc, char** argv)
         logger.checkpoint("host stopped");
         return 2;
     }
+    axent::daemon::DiscoveryScheduler scanner(discovery.scan_interval, [&] {
+        DeviceScan scan(share_hid);
+        const auto devices = host.refresh_devices();
+        if (device_control) device_control->reconcile_devices(devices);
+        log_discovery_errors(host.discovery_errors(), scan_errors, logger);
+    }, axent::daemon::InitialScan::AlreadyCompleted);
+    auto usb_watcher = host_options.enable_axtp_adapter || !discovery.axdp_devices_csv.empty()
+        ? axent::daemon::watch_usb_changes(scanner) : nullptr;
     const auto listening_port = device_control ? device_control->local_port() : server.local_port();
     logger.checkpoint("websocket listening", {{"bind_host", parsed.options.bind_host}, {"port", listening_port}});
 
@@ -289,6 +396,8 @@ int main(int argc, char** argv)
     }
 
     logger.checkpoint("shutdown requested");
+    usb_watcher.reset();
+    scanner.stop();
     device_control.reset();
     server.stop();
     logger.checkpoint("server stopped");

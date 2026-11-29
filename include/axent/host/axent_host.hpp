@@ -1,6 +1,7 @@
 #pragma once
 
 #include <functional>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -9,6 +10,7 @@
 #include <nlohmann/json.hpp>
 
 #include "axent/adapters/axtp_adapter.hpp"
+#include "axent/core/adapter_registration.hpp"
 #include "axent/core/types.hpp"
 #include "axent/firmware/firmware_update_service.hpp"
 #include "axent/input/input_route.hpp"
@@ -87,6 +89,12 @@ public:
     void stop();
     bool running() const;
 
+    // Register an owned module on a running Host. Registration lasts until
+    // stop/restart. A failed first scan is recorded and may be retried by refresh.
+    bool register_adapter(AdapterRegistration registration, std::string& error);
+    std::vector<RegisteredAdapter> registered_adapters() const;
+    std::vector<AdapterMethod> candidate_methods(const std::string& endpoint_id) const;
+    std::map<std::string, std::string> discovery_errors() const;
     std::vector<DeviceSnapshot> discover_devices() const;
     std::vector<DeviceSnapshot> refresh_devices();
     TransportDiagnostics transport_diagnostics() const;

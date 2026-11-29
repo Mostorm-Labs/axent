@@ -6,6 +6,7 @@
 #include <deque>
 #include <map>
 #include <mutex>
+#include <set>
 #include <shared_mutex>
 #include <stdexcept>
 #include <thread>
@@ -14,6 +15,7 @@
 
 #include "axent/adapters/axtp_adapter.hpp"
 #include "axent/adapters/mock_adapter.hpp"
+#include "axent/control/control_contract.hpp"
 #include "axent/core/broker.hpp"
 #include "axent/core/device_manager.hpp"
 #include "axent/core/flow_control.hpp"
@@ -27,6 +29,58 @@ namespace axent {
 namespace {
 
 thread_local bool g_in_media_stream_sink_callback = false;
+
+struct DiscoveryResult {
+    std::vector<DeviceSnapshot> devices;
+    std::string error;
+};
+
+DiscoveryResult scan_adapter(Adapter& adapter, const std::string& name)
+{
+    try {
+        auto devices = adapter.discover();
+        for (const auto& device : devices) {
+            if (device.adapter != name || device.id.empty()) {
+                return {{}, "scan returned a missing device ID or a foreign adapter binding"};
+            }
+        }
+        return {std::move(devices), {}};
+    } catch (const std::exception& error) {
+        const std::string message = error.what();
+        return {{}, message.empty() ? "device discovery failed" : message};
+    } catch (...) {
+        return {{}, "device discovery failed"};
+    }
+}
+
+AdapterRegistration builtin_registration(std::shared_ptr<Adapter> adapter)
+{
+    if (dynamic_cast<AxtpAdapter*>(adapter.get())) {
+        return {std::move(adapter), std::string(control::protocol_spec_version()),
+                axtp_device_methods(), "axtp_hid_selector"};
+    }
+    const bool mock = dynamic_cast<MockAdapter*>(adapter.get()) != nullptr;
+    AdapterRegistration registration{adapter, "1", {}, mock ? "mock_fixture" : "adapter_report"};
+    std::set<std::string> names;
+    for (const auto& capability : adapter->capabilities()) {
+        if (!capability.available) continue;
+        for (const auto& method : capability.methods) {
+            if (!names.insert(method.name).second) continue;
+            if (mock) {
+                const auto& standard = axtp_device_methods();
+                const auto found = std::find_if(standard.begin(), standard.end(), [&](const auto& item) {
+                    return item.name == method.name;
+                });
+                if (found != standard.end()) {
+                    registration.methods.push_back(*found);
+                    continue;
+                }
+            }
+            registration.methods.push_back({method.name, {}, {}, {}, "adapter_result"});
+        }
+    }
+    return registration;
+}
 
 std::string session_operation_key(const std::string& session_id)
 {
@@ -1299,7 +1353,23 @@ private:
 } // namespace
 
 struct AxentHost::Impl {
+    struct Module {
+        std::shared_ptr<const AdapterRegistration> registration;
+        AdapterMetadata metadata;
+        std::string scan_error;
+        bool poll = true;
+    };
+    // One discovery round at a time, independent of the device dispatch gate.
+    std::mutex scan_mutex;
+    std::map<std::string, Module> modules;
+    bool install(AdapterRegistration registration, bool legacy, bool poll, std::string& error);
+    bool registered(const Module& module) const
+    {
+        return broker && broker->binding(module.metadata.name).owner == module.registration;
+    }
+    void publish_scan(Module& module, DiscoveryResult scan);
     struct ResetSubscriptions {
+        std::map<std::string, Module> retired_modules;
         std::vector<std::shared_ptr<MediaSubscriptionState>> legacy;
         std::vector<std::shared_ptr<MediaStreamSubscriptionState>> streams;
     };
@@ -1322,8 +1392,7 @@ struct AxentHost::Impl {
     bool running = false;
     AxentHostOptions options;
     std::unique_ptr<Logger> logger;
-    std::unique_ptr<Adapter> axtp_adapter;
-    std::unique_ptr<MockAdapter> mock_adapter;
+    std::shared_ptr<Adapter> axtp_adapter;
     std::unique_ptr<DeviceManager> devices;
     std::unique_ptr<RouteManager> routes;
     std::unique_ptr<Middleware> middleware;
@@ -1351,6 +1420,7 @@ AxentHost::Impl::ResetSubscriptions AxentHost::Impl::reset()
 {
     ++lifecycle_generation;
     ResetSubscriptions subscriptions_to_close;
+    subscriptions_to_close.retired_modules.swap(modules);
     for (auto& entry : subscriptions) {
         for (auto& weak_subscription : entry.second) {
             if (auto subscription = weak_subscription.lock()) {
@@ -1386,12 +1456,75 @@ AxentHost::Impl::ResetSubscriptions AxentHost::Impl::reset()
     middleware.reset();
     routes.reset();
     devices.reset();
-    mock_adapter.reset();
     axtp_adapter.reset();
     logger.reset();
     sessions = SessionManager{};
     running = false;
     return subscriptions_to_close;
+}
+
+void AxentHost::Impl::publish_scan(Module& module, DiscoveryResult scan)
+{
+    module.scan_error = std::move(scan.error);
+    if (!module.scan_error.empty()) return;
+    const auto results = devices->reconcile_discovery(module.metadata.name, scan.devices, "discovery-missing");
+    for (std::size_t i = 0; i < results.size(); ++i) {
+        log_endpoint_binding_rejection(logger.get(), scan.devices[i], results[i]);
+    }
+}
+
+bool AxentHost::Impl::install(AdapterRegistration registration, bool legacy, bool poll, std::string& error)
+{
+    error.clear();
+    if (!registration.adapter || registration.version.empty() || registration.binding_source.empty()) {
+        error = "adapter, version and binding source are required";
+        return false;
+    }
+    AdapterMetadata metadata;
+    try {
+        metadata = registration.adapter->metadata();
+    } catch (const std::exception& exception) {
+        error = exception.what();
+        return false;
+    } catch (...) {
+        error = "could not read adapter metadata";
+        return false;
+    }
+    if (metadata.name.empty()) {
+        error = "adapter name is required";
+        return false;
+    }
+    {
+        std::lock_guard lock(mutex);
+        if (modules.count(metadata.name) || broker->binding(metadata.name).adapter) {
+            error = "adapter name already registered";
+            return false;
+        }
+    }
+    std::set<std::string> names;
+    std::set<std::uint16_t> ids;
+    for (const auto& method : registration.methods) {
+        if (!legacy && (method.name == "devices.list" || method.request_schema.empty() ||
+                        method.response_schema.empty() || method.completion.empty())) {
+            error = "adapter method needs its own route, request/response schemas and completion contract";
+            return false;
+        }
+        if (method.name.empty() || !names.insert(method.name).second ||
+            (method.protocol_id && !ids.insert(*method.protocol_id).second)) {
+            error = "empty or duplicate adapter method name or protocol ID";
+            return false;
+        }
+    }
+    auto source = std::make_shared<const AdapterRegistration>(std::move(registration));
+    auto scan = scan_adapter(*source->adapter, metadata.name);
+    std::lock_guard lock(mutex);
+    if (!broker->register_owned_adapter(metadata.name, source, !legacy, metadata.available)) {
+        error = "adapter name already registered";
+        return false;
+    }
+    auto& module = modules.emplace(metadata.name, Module{std::move(source), metadata, {}, poll}).first->second;
+    publish_scan(module, std::move(scan));
+    return true;
 }
 
 std::vector<ControlOperationPtr> AxentHost::Impl::take_control_operations_locked(
@@ -1567,9 +1700,11 @@ bool AxentHost::start(AxentHostOptions options)
     if (g_in_media_stream_sink_callback) {
         return false;
     }
-    std::lock_guard dispatch_lock(impl_->dispatch_mutex);
-    std::unique_ptr<Adapter> previous_axtp_adapter;
+    std::lock_guard scan_lock(impl_->scan_mutex);
     Impl::ResetSubscriptions subscriptions_to_close;
+    Impl::ResetSubscriptions failed_start;
+    std::unique_lock dispatch_lock(impl_->dispatch_mutex);
+    std::shared_ptr<Adapter> previous_axtp_adapter;
     std::vector<ControlOperationPtr> operations_to_cancel;
     {
         std::lock_guard<std::mutex> lock(impl_->mutex);
@@ -1593,9 +1728,14 @@ bool AxentHost::start(AxentHostOptions options)
         axtp_adapter->set_media_frame_callback({});
         axtp_adapter->set_media_stream_event_callback({});
     }
+    // Complete the old generation's native teardown before installing a
+    // replacement. Module destruction must not hold the Host dispatch gate.
+    dispatch_lock.unlock();
     previous_axtp_adapter.reset();
+    subscriptions_to_close.retired_modules.clear();
+    dispatch_lock.lock();
 
-    std::lock_guard<std::mutex> lock(impl_->mutex);
+    std::unique_lock state_lock(impl_->mutex);
     impl_->options = options;
     impl_->logger = std::make_unique<Logger>();
     impl_->devices = std::make_unique<DeviceManager>();
@@ -1604,21 +1744,23 @@ bool AxentHost::start(AxentHostOptions options)
     impl_->flow = std::make_unique<FlowControl>();
     impl_->broker = std::make_unique<Broker>(*impl_->routes, *impl_->middleware, *impl_->flow);
 
-    if (impl_->options.enable_mock_adapter) {
-        impl_->mock_adapter = std::make_unique<MockAdapter>();
-        for (const auto& device : impl_->mock_adapter->discover()) {
-            const auto result = impl_->devices->upsert(device);
-            log_endpoint_binding_rejection(impl_->logger.get(), device, result);
-        }
-        impl_->broker->register_adapter(*impl_->mock_adapter);
+    state_lock.unlock();
+    const auto abort_start = [&] {
+        std::lock_guard lock(impl_->mutex);
+        failed_start = impl_->reset();
+        return false;
+    };
+    std::string error;
+    if (options.enable_mock_adapter) {
+        auto adapter = std::make_shared<MockAdapter>();
+        if (!impl_->install(builtin_registration(adapter), true, false, error)) return abort_start();
     }
-    if (impl_->options.enable_axtp_adapter) {
-        if (impl_->options.axtp_adapter_factory) {
-            impl_->axtp_adapter = impl_->options.axtp_adapter_factory(impl_->options.axtp);
-        } else {
-            impl_->axtp_adapter = std::make_unique<AxtpAdapter>(impl_->options.axtp);
-        }
-        if (auto* axtp_adapter = dynamic_cast<AxtpAdapter*>(impl_->axtp_adapter.get())) {
+    if (options.enable_axtp_adapter) {
+        std::shared_ptr<Adapter> adapter = options.axtp_adapter_factory
+            ? options.axtp_adapter_factory(options.axtp) : std::make_unique<AxtpAdapter>(options.axtp);
+        if (!adapter) return abort_start();
+        if (!impl_->install(builtin_registration(adapter), true, true, error)) return abort_start();
+        if (auto* axtp_adapter = dynamic_cast<AxtpAdapter*>(adapter.get())) {
             axtp_adapter->set_media_frame_callback(
                 [this](std::string device_id, MediaFrame frame) {
                     this->publish_media_frame_for_device(std::move(device_id), std::move(frame));
@@ -1628,13 +1770,11 @@ bool AxentHost::start(AxentHostOptions options)
                     this->publish_media_stream_event_for_device(std::move(event));
                 });
         }
-        for (const auto& device : impl_->axtp_adapter->discover()) {
-            const auto result = impl_->devices->upsert(device);
-            log_endpoint_binding_rejection(impl_->logger.get(), device, result);
-        }
-        impl_->broker->register_adapter(*impl_->axtp_adapter);
+        std::lock_guard lock(impl_->mutex);
+        impl_->axtp_adapter = std::move(adapter);
     }
 
+    state_lock.lock();
     impl_->running = true;
     return true;
 }
@@ -1645,9 +1785,10 @@ void AxentHost::stop()
         throw std::logic_error(
             "AxentHost::stop cannot run synchronously from a media stream callback");
     }
-    std::lock_guard dispatch_lock(impl_->dispatch_mutex);
-    std::unique_ptr<Adapter> axtp_adapter;
+    std::lock_guard scan_lock(impl_->scan_mutex);
     Impl::ResetSubscriptions subscriptions_to_close;
+    std::unique_lock dispatch_lock(impl_->dispatch_mutex);
+    std::shared_ptr<Adapter> axtp_adapter;
     std::vector<ControlOperationPtr> operations_to_cancel;
     {
         std::lock_guard<std::mutex> lock(impl_->mutex);
@@ -1674,6 +1815,9 @@ void AxentHost::stop()
         adapter->set_media_frame_callback({});
         adapter->set_media_stream_event_callback({});
     }
+    dispatch_lock.unlock();
+    axtp_adapter.reset();
+    subscriptions_to_close.retired_modules.clear();
 }
 
 bool AxentHost::running() const
@@ -1685,33 +1829,75 @@ bool AxentHost::running() const
 std::vector<DeviceSnapshot> AxentHost::discover_devices() const
 {
     std::lock_guard<std::mutex> lock(impl_->mutex);
-    return impl_->devices ? impl_->devices->list() : std::vector<DeviceSnapshot>{};
+    return impl_->running && impl_->devices ? impl_->devices->list() : std::vector<DeviceSnapshot>{};
+}
+
+bool AxentHost::register_adapter(AdapterRegistration registration, std::string& error)
+{
+    if (g_in_media_stream_sink_callback) {
+        error = "cannot register an adapter during a media callback";
+        return false;
+    }
+    std::lock_guard scan_lock(impl_->scan_mutex);
+    if (!running()) {
+        error = "host not running";
+        return false;
+    }
+    return impl_->install(std::move(registration), false, true, error);
+}
+
+std::vector<RegisteredAdapter> AxentHost::registered_adapters() const
+{
+    std::lock_guard lock(impl_->mutex);
+    std::vector<RegisteredAdapter> result;
+    if (impl_->running) {
+        for (const auto& [name, module] : impl_->modules) {
+            if (!impl_->registered(module)) continue;
+            const auto& source = *module.registration;
+            result.push_back({module.metadata, source.version, source.methods,
+                              !module.scan_error.empty(), module.scan_error, source.binding_source});
+        }
+    }
+    return result;
+}
+
+std::vector<AdapterMethod> AxentHost::candidate_methods(const std::string& endpoint_id) const
+{
+    std::lock_guard lock(impl_->mutex);
+    if (!impl_->running) return {};
+    const auto route = impl_->routes->resolve_endpoint(endpoint_id);
+    if (!route) return {};
+    const auto selected = impl_->modules.find(route->adapter);
+    if (selected == impl_->modules.end() || !selected->second.metadata.available || !impl_->registered(selected->second)) return {};
+    return selected->second.registration->methods;
+}
+
+std::map<std::string, std::string> AxentHost::discovery_errors() const
+{
+    std::lock_guard lock(impl_->mutex);
+    std::map<std::string, std::string> errors;
+    if (!impl_->running) return errors;
+    for (const auto& [name, module] : impl_->modules) {
+        if (!module.scan_error.empty() && impl_->registered(module)) errors.emplace(name, module.scan_error);
+    }
+    return errors;
 }
 
 std::vector<DeviceSnapshot> AxentHost::refresh_devices()
 {
-    std::lock_guard dispatch_lock(impl_->dispatch_mutex);
-    Adapter* adapter = nullptr;
-    std::string adapter_name;
-    {
-        std::lock_guard<std::mutex> lock(impl_->mutex);
-        if (!impl_->running || !impl_->devices || !impl_->axtp_adapter) {
-            return {};
+    if (g_in_media_stream_sink_callback) return discover_devices();
+    std::lock_guard scan_lock(impl_->scan_mutex);
+    if (!running()) return {};
+    // Registration and lifecycle mutation also take scan_mutex, keeping these
+    // nodes alive. Slow driver discovery runs without the Host state/dispatch locks.
+    for (auto& [name, module] : impl_->modules) {
+        if (module.poll && impl_->registered(module)) {
+            auto scan = scan_adapter(*module.registration->adapter, name);
+            std::lock_guard lock(impl_->mutex);
+            if (impl_->registered(module)) impl_->publish_scan(module, std::move(scan));
         }
-        adapter = impl_->axtp_adapter.get();
-        adapter_name = adapter->metadata().name;
     }
-
-    const auto discovered = adapter->discover();
-
-    std::lock_guard<std::mutex> lock(impl_->mutex);
-    const auto results = impl_->devices->reconcile_discovery(
-        adapter_name, discovered, "discovery-missing");
-    for (std::size_t index = 0; index < discovered.size(); ++index) {
-        log_endpoint_binding_rejection(
-            impl_->logger.get(), discovered[index], results[index]);
-    }
-    return impl_->devices->list();
+    return discover_devices();
 }
 
 TransportDiagnostics AxentHost::transport_diagnostics() const

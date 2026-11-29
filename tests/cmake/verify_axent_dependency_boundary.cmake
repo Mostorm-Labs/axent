@@ -278,6 +278,8 @@ file(GLOB_RECURSE axent_code_boundary_files LIST_DIRECTORIES false
 )
 
 file(GLOB_RECURSE axent_hid_ownership_files LIST_DIRECTORIES false
+    "${AXENT_REPO_ROOT}/adapters/*.cpp"
+    "${AXENT_REPO_ROOT}/adapters/*.hpp"
     "${AXENT_REPO_ROOT}/src/adapters/*.cpp"
     "${AXENT_REPO_ROOT}/src/adapters/*.hpp"
     "${AXENT_REPO_ROOT}/src/tooling/*.cpp"
@@ -287,6 +289,7 @@ file(GLOB_RECURSE axent_hid_ownership_files LIST_DIRECTORIES false
 )
 
 file(GLOB_RECURSE axent_public_contract_headers LIST_DIRECTORIES false
+    "${AXENT_REPO_ROOT}/adapters/*/include/*.hpp"
     "${AXENT_REPO_ROOT}/include/axent/*.hpp"
 )
 list(FILTER axent_public_contract_headers EXCLUDE REGEX "[/\\\\]testing[/\\\\]")

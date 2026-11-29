@@ -1,12 +1,22 @@
 add_library(axentd_device_info STATIC device_info_control.cpp)
-# The daemon produces cancellable operations for the deferred AXTP handler.
-# Keep producer internals private to this in-tree target.
-target_include_directories(axentd_device_info PRIVATE "${PROJECT_SOURCE_DIR}/src/core" "${PROJECT_SOURCE_DIR}/common")
+target_include_directories(axentd_device_info PRIVATE "${PROJECT_SOURCE_DIR}/common")
 target_link_libraries(axentd_device_info PRIVATE axent::libaxent axent::axtp_control_endpoint ixwebsocket::ixwebsocket)
 axent_enable_warnings(axentd_device_info)
 
+add_library(axentd_discovery STATIC discovery.cpp usb_discovery_watcher.cpp)
+if(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
+    target_compile_definitions(axentd_discovery PRIVATE AXENTD_HAS_IOKIT_HOTPLUG=1)
+    target_link_libraries(axentd_discovery PRIVATE "-framework IOKit" "-framework CoreFoundation")
+endif()
+target_include_directories(axentd_discovery PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
+axent_enable_warnings(axentd_discovery)
+
 add_executable(axentd main.cpp)
-target_link_libraries(axentd PRIVATE axent_websocket_control axentd_device_info)
+target_link_libraries(axentd PRIVATE axent_websocket_control axentd_device_info axentd_discovery)
+if(TARGET axent::axdp_usb)
+    target_link_libraries(axentd PRIVATE axent::axdp_usb axent::transport_hidapi)
+    target_compile_definitions(axentd PRIVATE AXENTD_HAS_AXDP_USB=1)
+endif()
 if(NOT DEFINED CMAKE_RUNTIME_OUTPUT_DIRECTORY)
     set_target_properties(axentd PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}")
 endif()

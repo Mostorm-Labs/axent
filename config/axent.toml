@@ -13,3 +13,10 @@ mock = true
 axdp = true
 axtp = true
 tea = true
+
+[discovery]
+scan_interval_ms = 2000
+
+# To enable AXDP USB discovery, supply the deployment's supported-device CSV.
+# [discovery.axdp]
+# devices_csv = "catalogs/axdp/devices.csv"
