@@ -55,6 +55,15 @@ public:
                 ready_.notify_all();
                 return;
             }
+            if (message->type == ix::WebSocketMessageType::Close) {
+                {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    close_code_ = message->closeInfo.code;
+                    close_reason_ = message->closeInfo.reason;
+                }
+                ready_.notify_all();
+                return;
+            }
             if (message->type != ix::WebSocketMessageType::Message) {
                 return;
             }
@@ -103,6 +112,14 @@ public:
         return ready_.wait_for(lock, timeout, [this]() { return connected_; });
     }
 
+    bool wait_for_close(std::uint16_t code, const std::string& reason)
+    {
+        std::unique_lock<std::mutex> lock(mutex_);
+        return ready_.wait_for(lock, 2s, [&] {
+            return close_code_ == code && close_reason_ == reason;
+        });
+    }
+
     void stop()
     {
         socket_.stop();
@@ -113,6 +130,8 @@ private:
     std::condition_variable ready_;
     std::queue<std::string> messages_;
     bool connected_ = false;
+    std::uint16_t close_code_ = 0;
+    std::string close_reason_;
     ix::WebSocket socket_;
 };
 
@@ -622,6 +641,43 @@ void exercise_endpoint_handler_status_and_cancellation()
     (void)stop_token;
 }
 
+void exercise_idle_admission()
+{
+    axent::AxtpControlEndpoint endpoint;
+    require(endpoint.start().ok(), "idle test listener should start");
+    bool pending = true;
+    auto idle = [&] { return endpoint.close_admission_if_idle(80ms, [&] { return pending; }); };
+    require(!idle(), "outstanding work should prevent idle shutdown");
+    std::this_thread::sleep_for(100ms);
+    require(!idle(), "host work should keep an otherwise idle listener open");
+    {
+        WebSocketProbe peer(endpoint.local_port());
+        require(peer.next().at("op") == 0, "active client should be admitted");
+        pending = false;
+        std::this_thread::sleep_for(100ms);
+        require(!idle(), "a connected client should hold admission open");
+    }
+    require(!idle(), "closing a client should give the next client a full grace period");
+    // Connect and disconnect entirely between two calls to idle().
+    std::this_thread::sleep_for(60ms);
+    {
+        WebSocketProbe peer(endpoint.local_port());
+        require(peer.next().at("op") == 0, "short client should be admitted");
+    }
+    std::this_thread::sleep_for(35ms);
+    require(!idle(), "a short-lived client should restart idle grace");
+    const auto deadline = std::chrono::steady_clock::now() + 2s;
+    while (!idle()) {
+        require(std::chrono::steady_clock::now() < deadline, "idle admission should close");
+        std::this_thread::sleep_for(5ms);
+    }
+    WebSocketProbe late(endpoint.local_port());
+    require(late.wait_for_close(1013, "axentd idle shutdown"),
+            "retiring listener should explicitly refuse a new client for handoff");
+    require(!late.next_for(0ms), "retiring listener must not send Hello to a new client");
+    require(endpoint.stop().ok(), "quiescent listener should stop cleanly");
+}
+
 } // namespace
 
 int main()
@@ -646,6 +702,7 @@ int main()
     characterize_synchronous_endpoint_relay_bottleneck();
     exercise_queued_disconnect_reply_target();
     exercise_endpoint_handler_status_and_cancellation();
+    exercise_idle_admission();
 
     require(ControlStatus::success().ok(), "success status should be ok");
     require(!ControlStatus::busy().ok(), "busy status should not be ok");

@@ -1,20 +1,23 @@
 # axctl 调用手册
 
-**当前支持的调用。** 手动在一台上位机启动 `axentd --foreground --control axtp-ws`（默认 `127.0.0.1:6061`），再执行 `axctl --connect ws://127.0.0.1:6061 info endpoint/mock-primary --json`。省略 `--connect` 时读取相同的默认地址。成功时 stdout 输出 DeviceInfo 对象，失败时输出包含 `ok: false` 和 `error` 的 JSON。当前服务仅开放回环只读查询。
-
-**后续随包契约。** 以下服务发现、按需启动、设备与方法枚举、通用调用、远程授权及 JSONL 会话均为后续设计。部署时记录安装包中 `axctl`、`axentd` 的版本、CLI 契约版本及 AXTP profile/registry 版本。自动化使用对应版本的手册、schema 和示例，可在离线环境完成调用。
+**当前支持的调用。** 在安装了 `axctl` 和 `axentd` 的上位机执行 `axctl info endpoint/mock-primary --json` 即可读取内置模拟设备。成功时 stdout 输出 DeviceInfo，错误时输出含 `ok: false` 和 `error` 的 JSON。两种输出均为单个 JSON 对象，诊断文字在 stderr。
 
 ## 连接上位机
 
-设备接入的上位机安装 `axentd`、所需适配器和 SDK，管理员配置服务端点、设备可见性与身份凭据。本机 `axctl` 和 NearSync 先在该服务端点查找已运行的系统服务或普通后台实例；有一个可用就连接它。都未运行时，首次设备操作默认启动当前用户的普通后台 `axentd`，已安装但停止的系统服务保持停止。CLI 退出后其他客户端和任务继续使用后台实例，持续空闲达到配置时限后自动退出。
+- 默认连接 `127.0.0.1:6061`。客户端通过无设备副作用的 AXTP 私有方法 `axent.getHostInfo` 检查服务名、API 版本、实例 ID 和运行模式。这是本地部署的兼容性检查。端点类型不匹配或权限不足时，返回结构化错误。
+- 已有前台、系统服务或普通后台实例时，复用其端点。确认端口空闲时，普通查询启动与客户端位于同一目录的 `axentd`。并发启动的客户端等待同一实例就绪。按需后台启用内置 mock 和现有 AXTP HID 筛选器，实际设备在被选择时打开。不同安装目录的 NearSync 可以通过 `LocalOptions::daemon_executable` 指定已安装 daemon 的绝对路径。
+- 设备会话默认空闲 30 秒归还，普通后台在最后一个连接与在途操作结束后默认再等 60 秒退出。新活动会取消退出。CLI 环境变量 `AXENT_LOCAL_PORT` 选择本地端口，`AXENT_DAEMON_IDLE_MS` 配置本次新启动实例的进程宽限期，单位毫秒。现有实例保留原配置。
+- `axctl service start --json` 显式激活预先安装的 AXTP 系统服务，已就绪的系统服务直接返回 Host 信息。若此端点由普通后台或前台进程使用，返回 `endpoint_in_use`。服务模式持续运行，所查端口须与已安装的服务配置一致。普通查询不会注册或启动系统服务。
+- `--connect <ws-url>` 始终只连接给定地址，连接失败返回错误。新 daemon 的 AXTP 设备控制入口目前只监听回环。NearCast 的进程内 AxentHost 可独立使用同一设备，能否同时打开取决于设备及驱动。
 
-系统服务通过显式服务管理命令（拟议 `axctl service start`）或管理员配置的启动策略启动，由服务管理器管理生命周期。发现正在运行但无权访问或版本不兼容的服务实例时，报告连接错误。NearCast 等嵌入式产品在自身进程内管理 AxentHost，运行它们无需执行上述服务启动步骤。NearCast 已打开设备时，axctl 仍可经 axentd 请求访问同一台设备，无须预先关闭 NearCast。底层支持共享打开时两个程序可同时使用；驱动或 SDK 拒绝某次操作时，调用方按实际错误处理。以下是手动前台联调的拟议命令，6061 为示例端口。远程操作需要管理员配置加密入口、认证和方法权限。
+手动前台联调示例（两个终端）：
 
 ```sh
-axentd --foreground --control axtp-ws --bind 127.0.0.1 --port 6061
+axentd --foreground --control axtp-ws --bind 127.0.0.1 --port 6061 --session-idle-ms 30000
+axctl --connect ws://127.0.0.1:6061 info endpoint/mock-primary --json
 ```
 
-本机与远程采用相同的 AXTP over WebSocket 握手和方法。显式指定 `--connect <ws-url>` 时只连接给定地址，例如 `axctl --connect "$AXENT_URL" devices --json`。目标不可达、版本不兼容或授权拒绝时报告错误。SDK 始终在设备所属的宿主进程内运行。
+**后续随包契约。** 以下设计中的设备与方法枚举、通用调用、远程授权及 JSONL 会话待实现。部署时应记录程序、CLI 契约及 AXTP registry 的版本。
 
 ## 找到设备和可调用的方法
 

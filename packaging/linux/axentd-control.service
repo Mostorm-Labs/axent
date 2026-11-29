@@ -1,0 +1,11 @@
+[Unit]
+Description=Axent local AXTP device control
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/axentd --control axtp-ws --system-service --axtp-real
+DynamicUser=yes
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target

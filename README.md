@@ -32,10 +32,10 @@ Existing embedded path
     → AxentHost → Broker → selected adapter → device SDK → device
 ```
 
-- **`axent::client`** connects to a `ws://` endpoint, performs the AXTP handshake and
-  matches replies on a reusable connection. `axctl` uses this library today. The
-  new NearSync client will use the same API. Automatic local startup and JSONL
-  sessions are future milestones.
+- **`axent::client`** discovers the local daemon, starts an ordinary background
+  process on demand, or connects to an explicit `ws://` endpoint. It performs the
+  AXTP handshake and matches replies on a reusable connection. `axctl` uses this
+  library today. NearSync can use the same C++ API.
 - **`axentd`** is the background process on the computer connected to the devices.
   It runs an `AxentHost` and owns the handles for its callers. It serves the
   existing management WebSocket API by default. Select `--control axtp-ws` to
@@ -55,8 +55,17 @@ For wire examples, module boundaries and delivery milestones, see the
 
 ### Try the read-only client
 
-With the default standalone build, run the daemon in one terminal and the client
-in a second terminal. The built-in mock works without hardware.
+With the default standalone build, run the following command. It looks for an
+AXTP daemon at `127.0.0.1:6061`. If the port is free, it starts the `axentd`
+executable next to `axctl` as a detached background process. The built-in mock
+works without hardware.
+
+```sh
+build/axctl info endpoint/mock-primary --json
+```
+
+To run a persistent foreground instance and explicitly select its address, use
+two terminals:
 
 ```sh
 build/axentd --foreground --control axtp-ws --bind 127.0.0.1 --port 6061
@@ -67,14 +76,35 @@ build/axctl --connect ws://127.0.0.1:6061 info endpoint/mock-primary --json
 ```
 
 The result contains `identity.deviceId` equal to `mock-device-001` and
-`product.model` equal to `MockCam`. Each CLI invocation opens a client
-connection. The daemon retains its selected device's control lease until it
-stops. The read-only mode requires a loopback listener. Authenticated network
-deployment, device listing and idle lease reclamation are planned separately.
+`product.model` equal to `MockCam`. Each invocation opens a client connection.
+Repeated reads reuse the daemon's device handle. An unused control lease expires
+after 30 seconds by default. The on-demand process exits after all connections
+and outstanding work have been idle for 60 seconds. Foreground and system-service
+instances keep listening. A concurrent first read shares the device open with
+other reads for that device. An explicitly selected address is connect-only.
+
+For local activation, `AXENT_LOCAL_PORT` overrides port 6061 and
+`AXENT_DAEMON_IDLE_MS` sets the idle grace for a newly launched process. Both
+take positive decimal integers. Existing processes keep their own settings.
+The daemon accepts `--session-idle-ms` for the device lease timeout. An
+on-demand invocation can also specify `--idle-timeout-ms` for process retirement.
+
+`axctl service start` explicitly asks the OS manager to start an **already
+installed** AXTP system service and verifies that it is ready. A normal local
+query also reuses a running service. If an ordinary daemon already owns the
+selected endpoint, the service command reports `endpoint_in_use`. Service
+definitions are supplied for [launchd](packaging/macos/com.mostorm.axentd.control.plist),
+[systemd](packaging/linux/axentd-control.service) and
+[WinSW](packaging/windows/axentd-control-service.xml). Choose the installed binary
+path and device access permissions at deployment. These definitions use
+`--system-service`, independently of the legacy management service templates.
 
 A C++ consumer can set `AXENT_BUILD_CLIENT=ON`, use `add_subdirectory` and link
 `axent::client` without building the CLI. Include `<axent/client/client.hpp>`,
-call `Client::connect`, then call `Client::device_info` serially for each target.
+use `Client::connect_local` for local activation or `Client::connect` for
+connect-only mode, then call `Client::device_info` serially for each target.
+If the product installs its daemon in a different directory, provide its absolute
+path in `LocalOptions::daemon_executable`.
 See the [public client API](client/include/axent/client/client.hpp).
 
 ## New Axent Mainline

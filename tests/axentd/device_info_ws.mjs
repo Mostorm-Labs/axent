@@ -6,6 +6,40 @@ import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
 
 const daemon = process.argv[2];
+for (const args of [
+    ['--on-demand'], ['--system-service'],
+    ['--control', 'axtp-ws', '--on-demand', '--system-service'],
+    ['--control', 'axtp-ws', '--system-service', '--foreground'],
+    ['--control', 'axtp-ws', '--idle-timeout-ms', '-1'],
+    ['--control', 'axtp-ws', '--session-idle-ms', '500abc'],
+]) {
+    assert.equal(spawnSync(daemon, args, {timeout: 1500}).status, 1, args.join(' '));
+}
+const common = ['--control', 'axtp-ws', '--port', '0', '--idle-timeout-ms', '80',
+                '--session-idle-ms', '30'];
+assert.equal(spawnSync(daemon, [...common, '--on-demand'], {timeout: 4000}).status,
+             0, 'on-demand daemon should exit after continuous idle grace');
+for (const mode of ['--system-service', '--foreground']) {
+    const explicit = spawn(daemon, [...common, mode]);
+    const ended = once(explicit, 'exit');
+    const watchdog = setTimeout(() => explicit.kill('SIGKILL'), 5000);
+    try {
+        let listening = false;
+        for await (const line of createInterface({input: explicit.stdout})) {
+            if (line.includes('axentd listening on')) {
+                listening = true;
+                break;
+            }
+        }
+        assert.ok(listening, mode + ' should start');
+        await delay(250);
+        assert.equal(explicit.exitCode, null, mode + ' should remain alive beyond idle grace');
+    } finally {
+        explicit.kill();
+        await ended;
+        clearTimeout(watchdog);
+    }
+}
 const child = spawn(daemon, ['--foreground', '--control', 'axtp-ws', '--port', '0']);
 const closed = once(child, 'close');
 const stderr = [];
@@ -40,6 +74,9 @@ try {
     const identified = await next();
     assert.equal(identified.op, 3);
     assert.ok(identified.sid);
+    const duplicate = spawnSync(daemon, ['--control', 'axtp-ws', '--on-demand', '--port',
+        address.split(':')[1], '--idle-timeout-ms', '80'], {timeout: 3000});
+    assert.equal(duplicate.status, 2, 'a second daemon must not acquire the live endpoint');
     const route = { src: 'endpoint/test-client', dst: 'endpoint/mock-primary' };
     async function call(id, method, params, m) {
         socket.send(JSON.stringify({ sid: identified.sid, op: 7, m, d: { id, method, params } }));
@@ -65,6 +102,15 @@ try {
     assert.equal(unregistered.status.code, 0x0036);
     const conflicting = await call(6, 'device.getInfo', {deviceId: 'other-device'}, route);
     assert.equal(conflicting.status.code, 0x000a);
+    const host = await call(7, 'axent.getHostInfo', {});
+    assert.equal(host.status.code, 0, 'local discovery must identify the daemon before accessing a device');
+    assert.equal(host.result.service, 'axentd');
+    assert.equal(host.result.apiVersion, 1);
+    assert.equal(host.result.mode, 'foreground');
+    assert.equal(typeof host.result.instanceId, 'string');
+    assert.ok(host.result.instanceId.length);
+    assert.deepEqual((await call(8, 'axent.getHostInfo', {})).result, host.result);
+    assert.equal((await call(9, 'axent.getHostInfo', {x: 1})).status.code, 0x000a);
     await delay(100);
     assert.deepEqual(received, [], 'duplicate response');
 

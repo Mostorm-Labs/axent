@@ -1,0 +1,12 @@
+<service>
+  <id>axentd-control</id>
+  <name>Axent Device Control</name>
+  <description>Local AXTP device control endpoint.</description>
+  <executable>%BASE%\axentd.exe</executable>
+  <arguments>--control axtp-ws --system-service --axtp-real</arguments>
+  <startmode>Manual</startmode>
+  <log mode="roll-by-size">
+    <sizeThreshold>10485760</sizeThreshold>
+    <keepFiles>5</keepFiles>
+  </log>
+</service>

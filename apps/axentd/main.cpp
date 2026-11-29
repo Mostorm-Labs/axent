@@ -1,4 +1,5 @@
 #include <atomic>
+#include <charconv>
 #include <chrono>
 #include <csignal>
 #include <cstdint>
@@ -6,6 +7,16 @@
 #include <string_view>
 #include <thread>
 #include <vector>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
 
 #include "device_info_control.hpp"
 
@@ -41,13 +52,46 @@ axent::LogConfig make_log_config(const axent::AxentdCliOptions& options)
     return config;
 }
 
+struct DeviceControlOptions {
+    bool axtp_ws = false;
+    bool on_demand = false;
+    bool system_service = false;
+    std::chrono::milliseconds idle_timeout{60000};
+    std::chrono::milliseconds session_idle{30000};
+};
+
+#ifdef _WIN32
+// IXWebSocket enables SO_REUSEADDR. Winsock can admit a second listener on
+// that address, so cooperating services also keep an endpoint-scoped handle.
+class EndpointInstance {
+public:
+    bool acquire(const std::string& address, int port)
+    {
+        const auto family = address == "::1" ? L"v6-" : L"v4-";
+        const auto name = std::wstring(L"Global\\Axent-AXTP-") + family + std::to_wstring(port);
+        handle_ = CreateMutexW(nullptr, FALSE, name.c_str());
+        return handle_ != nullptr && GetLastError() != ERROR_ALREADY_EXISTS;
+    }
+
+    ~EndpointInstance()
+    {
+        if (handle_) CloseHandle(handle_);
+    }
+
+private:
+    HANDLE handle_ = nullptr;
+};
+#endif
+
 // Keep the existing management-mode parser and its defaults intact.
-axent::CliParseResult<axent::AxentdCliOptions> parse_options(int argc, char** argv, bool& axtp_ws)
+axent::CliParseResult<axent::AxentdCliOptions> parse_options(int argc, char** argv, DeviceControlOptions& control)
 {
     std::vector<char*> arguments{argv[0]};
     bool explicit_bind = false;
     bool explicit_port = false;
     bool ephemeral_port = false;
+    bool explicit_idle = false;
+    bool explicit_session_idle = false;
     auto error = [](std::string message) {
         return axent::CliParseResult<axent::AxentdCliOptions>{
             axent::CliParseStatus::Error, {}, std::move(message)};
@@ -55,11 +99,32 @@ axent::CliParseResult<axent::AxentdCliOptions> parse_options(int argc, char** ar
     for (int i = 1; i < argc; ++i) {
         const std::string_view token = argv[i];
         if (token == "--control") {
-            if (axtp_ws || i + 1 >= argc || std::string_view(argv[i + 1]) != "axtp-ws") {
+            if (control.axtp_ws || i + 1 >= argc || std::string_view(argv[i + 1]) != "axtp-ws") {
                 return error("expected --control axtp-ws exactly once");
             }
-            axtp_ws = true;
+            control.axtp_ws = true;
             ++i;
+            continue;
+        }
+        if (token == "--on-demand" || token == "--system-service") {
+            bool& enabled = token == "--on-demand" ? control.on_demand : control.system_service;
+            if (enabled) return error("repeated " + std::string(token));
+            enabled = true;
+            continue;
+        }
+        if (token == "--idle-timeout-ms" || token == "--session-idle-ms") {
+            const bool process_idle = token == "--idle-timeout-ms";
+            bool& specified = process_idle ? explicit_idle : explicit_session_idle;
+            if (specified || ++i == argc) return error("expected one value for " + std::string(token));
+            specified = true;
+            std::string_view value = argv[i];
+            int ms = 0;
+            const auto end = value.data() + value.size();
+            const auto parsed = std::from_chars(value.data(), end, ms);
+            if (parsed.ec != std::errc{} || parsed.ptr != end || ms <= 0) {
+                return error("expected positive integer milliseconds for " + std::string(token));
+            }
+            (process_idle ? control.idle_timeout : control.session_idle) = std::chrono::milliseconds(ms);
             continue;
         }
         if (token == "--bind") {
@@ -75,11 +140,18 @@ axent::CliParseResult<axent::AxentdCliOptions> parse_options(int argc, char** ar
         }
         arguments.push_back(argv[i]);
     }
-    if (!axtp_ws) {
+    if (!control.axtp_ws) {
+        if (control.on_demand || control.system_service || explicit_idle || explicit_session_idle) {
+            return error("device service options require --control axtp-ws");
+        }
         return axent::parse_axentd_cli(argc, argv);
     }
     auto parsed = axent::parse_axentd_cli(static_cast<int>(arguments.size()), arguments.data());
     if (parsed.status == axent::CliParseStatus::Ok) {
+        if ((control.on_demand && control.system_service) ||
+            (parsed.options.foreground && (control.on_demand || control.system_service))) {
+            return error("select one of --on-demand, --system-service or --foreground");
+        }
         if (!explicit_bind) {
             parsed.options.bind_host = "127.0.0.1";
         }
@@ -98,15 +170,19 @@ axent::CliParseResult<axent::AxentdCliOptions> parse_options(int argc, char** ar
 std::string usage()
 {
     return axent::axentd_usage() +
-        "  --control axtp-ws  Serve AXTP on loopback (default port 6061, 0 for automatic)\n";
+        "  --control axtp-ws        Serve AXTP on loopback (default port 6061, 0 for automatic)\n"
+        "  --on-demand              Exit after all clients and work have been idle\n"
+        "  --system-service         Run until stopped by the service manager\n"
+        "  --idle-timeout-ms <ms>   On-demand process idle grace (default 60000)\n"
+        "  --session-idle-ms <ms>   Retain idle device sessions for this long (default 30000)\n";
 }
 
 } // namespace
 
 int main(int argc, char** argv)
 {
-    bool axtp_ws = false;
-    const auto parsed = parse_options(argc, argv, axtp_ws);
+    DeviceControlOptions control;
+    const auto parsed = parse_options(argc, argv, control);
 
     if (parsed.status == axent::CliParseStatus::Error) {
         std::cerr << parsed.message << "\n" << usage();
@@ -121,6 +197,14 @@ int main(int argc, char** argv)
         print_product_version(std::cout);
         return 0;
     }
+#ifdef _WIN32
+    EndpointInstance endpoint_instance;
+    if (control.axtp_ws && parsed.options.port != 0 &&
+        !endpoint_instance.acquire(parsed.options.bind_host, parsed.options.port)) {
+        std::cerr << "AXTP service endpoint is already in use or inaccessible\n";
+        return 2;
+    }
+#endif
 
     axent::Logger logger(make_log_config(parsed.options));
     logger.checkpoint("process start");
@@ -161,9 +245,17 @@ int main(int argc, char** argv)
     const auto port = static_cast<std::uint16_t>(parsed.options.port);
     logger.checkpoint("websocket starting", {{"bind_host", parsed.options.bind_host}, {"port", parsed.options.port}});
     bool started = false;
-    if (axtp_ws) {
-        device_control = std::make_unique<axent::daemon::DeviceInfoControl>(host);
+    if (control.axtp_ws) {
+        std::string mode = "foreground";
+        if (control.on_demand) mode = "on_demand";
+        if (control.system_service) mode = "service";
+        device_control = std::make_unique<axent::daemon::DeviceInfoControl>(host, control.session_idle, mode);
         started = device_control->start(parsed.options.bind_host, port);
+#ifdef _WIN32
+        if (started && port == 0) {
+            started = endpoint_instance.acquire(parsed.options.bind_host, device_control->local_port());
+        }
+#endif
     } else {
         started = server.start(control_plane, parsed.options.bind_host, port);
     }
@@ -185,12 +277,15 @@ int main(int argc, char** argv)
               << " axentd listening on " << parsed.options.bind_host
               << ':' << listening_port << std::endl;
 
-    if (!parsed.options.foreground) {
+    if (!control.axtp_ws && !parsed.options.foreground) {
         std::cout << "service mode scaffold active\n";
     }
 
     while (running.load()) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        if (control.on_demand && device_control->close_admission_if_idle(control.idle_timeout)) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(control.on_demand ? 25 : 200));
     }
 
     logger.checkpoint("shutdown requested");

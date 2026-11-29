@@ -1,6 +1,10 @@
+#include <charconv>
 #include <chrono>
+#include <cstdlib>
 #include <iostream>
+#include <limits>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include <nlohmann/json.hpp>
@@ -9,14 +13,24 @@
 
 namespace {
 
-constexpr char default_url[] = "ws://127.0.0.1:6061";
 constexpr auto request_timeout = std::chrono::seconds(5);
 
 void print_help()
 {
     std::cout << "Usage: axctl [--connect <ws-url>] info <endpoint> [--json]\n"
-              << "Read device information over AXTP WebSocket.\n"
-              << "The default endpoint is " << default_url << ".\n";
+              << "       axctl service start [--json]\n"
+              << "Local info reuses a running host or starts axentd on demand (127.0.0.1:6061).\n"
+              << "--connect only connects to the given AXTP WebSocket endpoint.\n";
+}
+
+bool local_setting(const char* name, int maximum, int& value)
+{
+    const char* raw = std::getenv(name);
+    if (!raw) return true;
+    std::string_view text(raw);
+    const auto end = text.data() + text.size();
+    const auto parsed = std::from_chars(text.data(), end, value);
+    return parsed.ec == std::errc{} && parsed.ptr == end && value > 0 && value <= maximum;
 }
 
 int report_error(int exit_code, const std::string& code, const std::string& delivery,
@@ -76,13 +90,31 @@ int main(int argc, char* argv[])
         }
     }
 
-    if (positional.size() != 2 || positional[0] != "info" || positional[1].empty()) {
-        return usage_error("expected info <endpoint>. See axctl --help");
+    const bool start_service = positional == std::vector<std::string>{"service", "start"};
+    if (!start_service && (positional.size() != 2 || positional[0] != "info" || positional[1].empty())) {
+        return usage_error("expected info <endpoint> or service start. See axctl --help");
+    }
+    if (start_service && !connect_url.empty()) {
+        return usage_error("service start manages the local service and cannot take --connect");
     }
     axent::client::Client client;
-    auto result = client.connect(connect_url.empty() ? default_url : connect_url,
-                                 "ep_axctl", request_timeout);
-    if (result.ok()) {
+    axent::client::Result result;
+    if (!connect_url.empty()) {
+        result = client.connect(connect_url, "ep_axctl", request_timeout);
+    } else {
+        axent::client::LocalOptions options;
+        int port = options.port;
+        int idle_ms = static_cast<int>(options.idle_timeout.count());
+        if (!local_setting("AXENT_LOCAL_PORT", 65535, port) ||
+            !local_setting("AXENT_DAEMON_IDLE_MS", std::numeric_limits<int>::max(), idle_ms)) {
+            return usage_error("invalid AXENT_LOCAL_PORT or AXENT_DAEMON_IDLE_MS");
+        }
+        options.port = static_cast<std::uint16_t>(port);
+        options.idle_timeout = std::chrono::milliseconds(idle_ms);
+        options.system_service = start_service;
+        result = client.connect_local(options, "ep_axctl", request_timeout);
+    }
+    if (result.ok() && !start_service) {
         result = client.device_info(positional[1], request_timeout);
     }
     if (!result.ok()) {

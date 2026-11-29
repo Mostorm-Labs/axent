@@ -1,11 +1,13 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <queue>
 #include <string>
 #include <utility>
@@ -47,6 +49,11 @@ public:
 
     void open() override {
         close();
+        {
+            std::lock_guard<std::mutex> lock(_clientsMutex);
+            _admissionClosed = false;
+            _idleSince = std::chrono::steady_clock::now();
+        }
         _netInitialized = ix::initNetSystem();
         const auto listenPort = _port == 0 ? ix::getFreePort() : static_cast<int>(_port);
         if (listenPort <= 0) {
@@ -65,7 +72,13 @@ public:
                 if (message->type == ix::WebSocketMessageType::Open) {
                     auto client = findClient(webSocket);
                     {
-                        std::lock_guard<std::mutex> lock(_clientsMutex);
+                        std::unique_lock<std::mutex> lock(_clientsMutex);
+                        if (_admissionClosed) {
+                            lock.unlock();
+                            webSocket.close(1013, "axentd idle shutdown");
+                            return;
+                        }
+                        _idleSince.reset();
                         const bool firstClient = _clients.empty();
                         const auto id = connectionId(connectionState);
                         removeReplyTargetLocked(id);
@@ -92,7 +105,9 @@ public:
                         std::lock_guard<std::mutex> lock(_clientsMutex);
                         const auto id = connectionId(connectionState);
                         removeReplyTargetLocked(id);
-                        _clients.erase(id);
+                        if (_clients.erase(id) != 0 && _clients.empty()) {
+                            _idleSince = std::chrono::steady_clock::now();
+                        }
                         _hasConnection.store(!_clients.empty());
                     }
                     runConnectionChangedHookForTesting();
@@ -102,21 +117,24 @@ public:
                     return;
                 }
                 const auto id = connectionId(connectionState);
-                std::uint64_t reply_target = 0;
+                bool overflow = false;
                 {
-                    std::lock_guard<std::mutex> lock(_clientsMutex);
-                    if (const auto target = _replyTargets.find(id); target != _replyTargets.end()) {
-                        reply_target = target->second;
+                    std::scoped_lock lock(_clientsMutex, _rxMutex);
+                    const auto target = _replyTargets.find(id);
+                    if (_admissionClosed || target == _replyTargets.end()) {
+                        return;
+                    }
+                    overflow = message->str.size() > 65536 || _rxMessages.size() >= 1024 ||
+                               message->str.size() > kQueueBytes - _rxBytes;
+                    if (!overflow) {
+                        _rxBytes += message->str.size();
+                        _rxMessages.push(ReceivedMessage{id, target->second, message->str});
                     }
                 }
-                bool overflow=false;
-                {
-                    std::lock_guard<std::mutex> lock(_rxMutex);
-                    overflow=message->str.size()>65536 || _rxMessages.size()>=1024 ||
-                        message->str.size()>kQueueBytes-_rxBytes;
-                    if(!overflow){_rxBytes+=message->str.size();_rxMessages.push(ReceivedMessage{id, reply_target, message->str});}
+                if (overflow) {
+                    webSocket.close(1013, "control request backpressure");
+                    return;
                 }
-                if(overflow){webSocket.close(1013,"control request backpressure");return;}
                 runMessageQueuedHookForTesting();
             });
         const bool started = _server->listenAndStart();
@@ -207,6 +225,7 @@ public:
             } dispatchGuard(_dispatchConnectionId, _dispatchReplyTarget);
             _sink->onBytes(
                 reinterpret_cast<const Byte*>(message.text.data()), message.text.size());
+            noteDispatchCompleted();
         }
     }
 
@@ -285,6 +304,28 @@ public:
 
     bool hasConnection() const {
         return _server != nullptr && _hasConnection.load();
+    }
+
+    // The endpoint serializes this decision with active dispatch. The Open
+    // callback uses the same client lock, so a racing peer either keeps this
+    // listener alive or receives a close before any AXTP request is admitted.
+    bool closeAdmissionIfIdle(std::chrono::milliseconds grace, bool busy, bool hostKeepsAlive) {
+        std::scoped_lock lock(_clientsMutex, _rxMutex);
+        if (_admissionClosed) return true;
+        if (busy || !_clients.empty() || !_rxMessages.empty()) {
+            _idleSince.reset();
+            return false;
+        }
+        const auto now = std::chrono::steady_clock::now();
+        if (!_idleSince) _idleSince = now;
+        if (now - *_idleSince < grace || hostKeepsAlive) return false;
+        _admissionClosed = true;
+        return true;
+    }
+
+    void noteDispatchCompleted() {
+        std::lock_guard<std::mutex> lock(_clientsMutex);
+        if (_clients.empty()) _idleSince = std::chrono::steady_clock::now();
     }
 
     std::uint64_t connectionGeneration() const {
@@ -443,6 +484,8 @@ private:
     std::atomic<std::uint64_t> _connectionGeneration{0};
     bool _netInitialized = false;
     mutable std::mutex _clientsMutex;
+    bool _admissionClosed = false;
+    std::optional<std::chrono::steady_clock::time_point> _idleSince;
     std::map<std::string, std::shared_ptr<ix::WebSocket>> _clients;
     std::map<std::string, std::uint64_t> _replyTargets;
     std::map<std::uint64_t, std::string> _connectionIdsByReplyTarget;

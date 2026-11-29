@@ -1,6 +1,8 @@
 #pragma once
 
+#include <chrono>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -44,6 +46,13 @@ public:
     control::ControlStatus stop();
     bool running() const noexcept;
     std::uint16_t local_port() const noexcept;
+
+    // Retire only after an uninterrupted idle interval. On success new peers
+    // are refused and the owner should call stop(). The optional predicate
+    // keeps it alive for host-owned work and its idle grace. The predicate
+    // must not re-enter the endpoint.
+    bool close_admission_if_idle(std::chrono::milliseconds grace,
+                                 const std::function<bool()>& host_keeps_alive = {});
 
     control::ControlStatus post(control::ControlTask task);
 

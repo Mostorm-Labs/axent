@@ -6,6 +6,7 @@
 #include <deque>
 #include <map>
 #include <mutex>
+#include <shared_mutex>
 #include <stdexcept>
 #include <thread>
 #include <utility>
@@ -1338,11 +1339,17 @@ struct AxentHost::Impl {
     std::map<std::string, std::string> media_owner_session_by_device;
     std::shared_ptr<HostLeaseRegistry> lease_registry = std::make_shared<HostLeaseRegistry>();
     std::unique_ptr<firmware::MaintenanceLeaseProvider> maintenance_provider;
-    std::mutex dispatch_mutex;
+    // A shared lifecycle pin preserves the Host/adapter lifetime while
+    // independent control handles are opened or closed on their device gates.
+    std::shared_mutex dispatch_mutex;
+    std::uint64_t lifecycle_generation = 0;
+    std::map<std::string, std::mutex> device_control_gates;
+    std::mutex endpoint_submission_mutex;
 };
 
 AxentHost::Impl::ResetSubscriptions AxentHost::Impl::reset()
 {
+    ++lifecycle_generation;
     ResetSubscriptions subscriptions_to_close;
     for (auto& entry : subscriptions) {
         for (auto& weak_subscription : entry.second) {
@@ -1373,6 +1380,7 @@ AxentHost::Impl::ResetSubscriptions AxentHost::Impl::reset()
     }
     leases.clear();
     media_owner_session_by_device.clear();
+    device_control_gates.clear();
     broker.reset();
     flow.reset();
     middleware.reset();
@@ -1559,7 +1567,7 @@ bool AxentHost::start(AxentHostOptions options)
     if (g_in_media_stream_sink_callback) {
         return false;
     }
-    std::lock_guard<std::mutex> dispatch_lock(impl_->dispatch_mutex);
+    std::lock_guard dispatch_lock(impl_->dispatch_mutex);
     std::unique_ptr<Adapter> previous_axtp_adapter;
     Impl::ResetSubscriptions subscriptions_to_close;
     std::vector<ControlOperationPtr> operations_to_cancel;
@@ -1637,7 +1645,7 @@ void AxentHost::stop()
         throw std::logic_error(
             "AxentHost::stop cannot run synchronously from a media stream callback");
     }
-    std::lock_guard<std::mutex> dispatch_lock(impl_->dispatch_mutex);
+    std::lock_guard dispatch_lock(impl_->dispatch_mutex);
     std::unique_ptr<Adapter> axtp_adapter;
     Impl::ResetSubscriptions subscriptions_to_close;
     std::vector<ControlOperationPtr> operations_to_cancel;
@@ -1682,7 +1690,7 @@ std::vector<DeviceSnapshot> AxentHost::discover_devices() const
 
 std::vector<DeviceSnapshot> AxentHost::refresh_devices()
 {
-    std::lock_guard<std::mutex> dispatch_lock(impl_->dispatch_mutex);
+    std::lock_guard dispatch_lock(impl_->dispatch_mutex);
     Adapter* adapter = nullptr;
     std::string adapter_name;
     {
@@ -1744,7 +1752,17 @@ SessionLease AxentHost::acquire_session(const SessionAcquireRequest& request)
                 "host lifecycle unavailable during media stream callback",
                 ControlStatus::Busy};
     }
-    std::lock_guard<std::mutex> dispatch_lock(impl_->dispatch_mutex);
+    // Control-only opens use the adapter's per-device session mutex. Media
+    // setup and host lifecycle changes keep their existing exclusive fence.
+    std::unique_lock media_lock(impl_->dispatch_mutex, std::defer_lock);
+    std::shared_lock control_lock(impl_->dispatch_mutex, std::defer_lock);
+    if (request.media) {
+        media_lock.lock();
+    } else {
+        control_lock.lock();
+    }
+
+    std::mutex* device_gate = nullptr;
     AxtpAdapter* session_adapter = nullptr;
     AxtpAdapter* media_adapter = nullptr;
     {
@@ -1757,6 +1775,9 @@ SessionLease AxentHost::acquire_session(const SessionAcquireRequest& request)
         if (!device.has_value()) {
             return {false, "", request.device_id, request.client_id, false, "device not found",
                     ControlStatus::NotFound};
+        }
+        if (!request.media) {
+            device_gate = &impl_->device_control_gates[request.device_id];
         }
         if (request.media
             && impl_->media_owner_session_by_device.find(request.device_id)
@@ -1772,6 +1793,8 @@ SessionLease AxentHost::acquire_session(const SessionAcquireRequest& request)
         }
     }
 
+    std::unique_lock<std::mutex> device_lock;
+    if (device_gate) device_lock = std::unique_lock(*device_gate);
     std::string activity_reason;
     if (!impl_->lease_registry->acquire_activity(
             request.device_id, request.media, activity_reason)) {
@@ -1829,7 +1852,27 @@ void AxentHost::release_session(const std::string& session_id, const std::string
         throw std::logic_error(
             "AxentHost::release_session cannot run synchronously from a media stream callback");
     }
-    std::lock_guard<std::mutex> dispatch_lock(impl_->dispatch_mutex);
+    std::shared_lock control_lock(impl_->dispatch_mutex);
+    std::unique_lock media_lock(impl_->dispatch_mutex, std::defer_lock);
+    std::mutex* device_gate = nullptr;
+    {
+        std::lock_guard lock(impl_->mutex);
+        const auto lease = impl_->lease_for_session_locked(session_id);
+        if (!lease) return;
+        if (!lease->media) device_gate = &impl_->device_control_gates[lease->device_id];
+    }
+    std::unique_lock<std::mutex> device_lock;
+    if (device_gate) {
+        device_lock = std::unique_lock(*device_gate);
+    } else {
+        // The upgrade admits a concurrent stop/start. Reused textual session
+        // IDs from a replacement Host must not be released by this call.
+        const auto generation = impl_->lifecycle_generation;
+        control_lock.unlock();
+        media_lock.lock();
+        if (impl_->lifecycle_generation != generation) return;
+    }
+    std::optional<SessionLease> released_lease;
     std::string reset_device_id;
     AxtpAdapter* reset_adapter = nullptr;
     AxtpAdapter* media_adapter_to_unbind = nullptr;
@@ -1866,9 +1909,7 @@ void AxentHost::release_session(const std::string& session_id, const std::string
             impl_->sessions.close_device_session(session_id);
         }
         impl_->leases.erase(session_id);
-        if (lease.has_value()) {
-            impl_->lease_registry->release_activity(lease->device_id, lease->media);
-        }
+        released_lease = lease;
         if (lease.has_value() &&
             impl_->is_axtp_device_locked(lease->device_id) &&
             !impl_->has_lease_for_device_locked(lease->device_id)) {
@@ -1892,6 +1933,9 @@ void AxentHost::release_session(const std::string& session_id, const std::string
     if (reset_adapter != nullptr && !reset_device_id.empty()) {
         reset_adapter->reset_session_for_device(reset_device_id);
     }
+    if (released_lease) {
+        impl_->lease_registry->release_activity(released_lease->device_id, released_lease->media);
+    }
 }
 
 firmware::MaintenanceLeaseProvider& AxentHost::maintenance_lease_provider()
@@ -1908,7 +1952,7 @@ bool AxentHost::reserve_maintenance(
         reason = "host lifecycle unavailable during media stream callback";
         return false;
     }
-    std::lock_guard<std::mutex> dispatch_lock(impl_->dispatch_mutex);
+    std::shared_lock dispatch_lock(impl_->dispatch_mutex);
     std::shared_ptr<HostLeaseRegistry> registry;
     {
         std::lock_guard<std::mutex> lock(impl_->mutex);
@@ -2184,7 +2228,7 @@ VideoStreamParamsResult AxentHost::set_video_stream_params(
     const std::string& session_id,
     const VideoStreamParamsRequest& request)
 {
-    std::lock_guard<std::mutex> dispatch_lock(impl_->dispatch_mutex);
+    std::lock_guard dispatch_lock(impl_->dispatch_mutex);
     AxtpAdapter* adapter = nullptr;
     std::string device_id;
     {
@@ -2207,7 +2251,7 @@ VideoStreamParamsResult AxentHost::set_video_stream_params(
 VideoStreamParamsState AxentHost::video_stream_params_state(
     const std::string& session_id) const
 {
-    std::lock_guard<std::mutex> dispatch_lock(impl_->dispatch_mutex);
+    std::lock_guard dispatch_lock(impl_->dispatch_mutex);
     const AxtpAdapter* adapter = nullptr;
     std::string device_id;
     {
@@ -2234,7 +2278,7 @@ VideoStreamParamsSubscriptionPtr AxentHost::subscribe_video_stream_params(
     if (!observer) {
         return {};
     }
-    std::lock_guard<std::mutex> dispatch_lock(impl_->dispatch_mutex);
+    std::lock_guard dispatch_lock(impl_->dispatch_mutex);
     AxtpAdapter* adapter = nullptr;
     std::string device_id;
     {
@@ -2290,7 +2334,7 @@ ControlOperationPtr AxentHost::call_async(
     // request into another media-path stall.  The operation can be retried
     // by the caller when the gate is busy; all actual adapter/session work
     // remains serialized by the dispatch owner after acceptance.
-    std::unique_lock<std::mutex> dispatch_lock(impl_->dispatch_mutex, std::defer_lock);
+    std::unique_lock dispatch_lock(impl_->dispatch_mutex, std::defer_lock);
     if (!dispatch_lock.try_lock()) {
         return make_completed_control_operation(
             {ControlStatus::Busy,
@@ -2361,7 +2405,7 @@ ControlOperationPtr AxentHost::call_endpoint(
             : accepted_at + options.timeout;
     }
 
-    std::unique_lock<std::mutex> dispatch_lock(impl_->dispatch_mutex, std::defer_lock);
+    std::shared_lock dispatch_lock(impl_->dispatch_mutex, std::defer_lock);
     if (!dispatch_lock.try_lock()) {
         return make_completed_control_operation(
             {ControlStatus::Busy,
@@ -2370,6 +2414,14 @@ ControlOperationPtr AxentHost::call_endpoint(
                             : "host dispatch busy"}}});
     }
 
+    // Adapters need not accept simultaneous calls to their submission hook.
+    // Keeping this short gate separate from physical opens/teardowns preserves
+    // the original fail-fast submission contract without stalling other devices.
+    std::unique_lock submission_lock(impl_->endpoint_submission_mutex, std::try_to_lock);
+    if (!submission_lock.owns_lock()) {
+        return make_completed_control_operation({ControlStatus::Busy, {{"error", "host dispatch busy"}}});
+    }
+    std::unique_lock<std::mutex> device_lock;
     ControlCommand command;
     Broker* broker = nullptr;
     {
@@ -2377,6 +2429,12 @@ ControlOperationPtr AxentHost::call_endpoint(
         if (!impl_->broker) {
             return make_completed_control_operation(
                 {ControlStatus::Unavailable, {{"error", "host not running"}}});
+        }
+        if (const auto route = impl_->routes->resolve_endpoint(request.destination_endpoint_id)) {
+            device_lock = std::unique_lock(impl_->device_control_gates[route->device_id], std::try_to_lock);
+            if (!device_lock.owns_lock()) {
+                return make_completed_control_operation({ControlStatus::Busy, {{"error", "device session busy"}}});
+            }
         }
         broker = impl_->broker.get();
         command.request_id = request.source_endpoint_id + ":" +
@@ -2410,7 +2468,7 @@ input::StreamOpenResult AxentHost::open_input_stream(
     const std::string& session_id,
     const input::StreamOpenRequest& request)
 {
-    std::lock_guard<std::mutex> dispatch_lock(impl_->dispatch_mutex);
+    std::lock_guard dispatch_lock(impl_->dispatch_mutex);
     std::string device_id;
     {
         std::lock_guard<std::mutex> lock(impl_->mutex);
@@ -2435,7 +2493,7 @@ bool AxentHost::set_input_source(
     input::SourceDescriptor source,
     std::string* reason)
 {
-    std::lock_guard<std::mutex> dispatch_lock(impl_->dispatch_mutex);
+    std::lock_guard dispatch_lock(impl_->dispatch_mutex);
     std::string device_id;
     {
         std::lock_guard<std::mutex> lock(impl_->mutex);
@@ -2462,7 +2520,7 @@ bool AxentHost::set_input_source(
 
 std::uint64_t AxentHost::input_session_generation(const std::string& session_id) const
 {
-    std::lock_guard<std::mutex> dispatch_lock(impl_->dispatch_mutex);
+    std::lock_guard dispatch_lock(impl_->dispatch_mutex);
     std::string device_id;
     {
         std::lock_guard<std::mutex> lock(impl_->mutex);
@@ -2476,7 +2534,7 @@ std::uint64_t AxentHost::input_session_generation(const std::string& session_id)
 
 std::optional<input::SourceDescriptor> AxentHost::input_source(const std::string& session_id) const
 {
-    std::lock_guard<std::mutex> dispatch_lock(impl_->dispatch_mutex);
+    std::lock_guard dispatch_lock(impl_->dispatch_mutex);
     std::string device_id;
     {
         std::lock_guard<std::mutex> lock(impl_->mutex);
@@ -2490,7 +2548,7 @@ std::optional<input::SourceDescriptor> AxentHost::input_source(const std::string
 
 input::StreamRouteSnapshot AxentHost::input_stream_snapshot(const std::string& session_id) const
 {
-    std::lock_guard<std::mutex> dispatch_lock(impl_->dispatch_mutex);
+    std::lock_guard dispatch_lock(impl_->dispatch_mutex);
     std::string device_id;
     {
         std::lock_guard<std::mutex> lock(impl_->mutex);
@@ -2511,7 +2569,7 @@ input::StreamResult AxentHost::send_input_frame(
         if (reason) *reason = "authenticated_session_mismatch";
         return input::StreamResult::Rejected;
     }
-    std::lock_guard<std::mutex> dispatch_lock(impl_->dispatch_mutex);
+    std::lock_guard dispatch_lock(impl_->dispatch_mutex);
     std::string device_id;
     {
         std::lock_guard<std::mutex> lock(impl_->mutex);
@@ -2536,7 +2594,7 @@ input::StreamResult AxentHost::close_input_stream(
     std::string reason)
 {
     if (handle.authenticated_session != session_id) return input::StreamResult::Rejected;
-    std::lock_guard<std::mutex> dispatch_lock(impl_->dispatch_mutex);
+    std::lock_guard dispatch_lock(impl_->dispatch_mutex);
     std::string device_id;
     {
         std::lock_guard<std::mutex> lock(impl_->mutex);

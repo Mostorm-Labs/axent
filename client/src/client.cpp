@@ -1,5 +1,6 @@
 #include "axent/client/client.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <charconv>
 #include <deque>
@@ -7,6 +8,7 @@
 #include <stdexcept>
 #include <string_view>
 #include <utility>
+#include <thread>
 
 #include <ixwebsocket/IXNetSystem.h>
 #include <ixwebsocket/IXUrlParser.h>
@@ -14,6 +16,9 @@
 
 #include "axent/control/control_contract.hpp"
 #include "sdk/axtp_client.hpp"
+#include "local_activation.hpp"
+#include "local_control_contract.hpp"
+#include "start_installed_service.hpp"
 
 namespace axent::client {
 namespace {
@@ -59,9 +64,15 @@ public:
         socket_.disablePerMessageDeflate();
         socket_.setOnMessageCallback([this](const ix::WebSocketMessagePtr& message) {
             if (message->type == ix::WebSocketMessageType::Error) {
+                // The pinned IX handshake emits this prefix only when the
+                // TCP connect syscall failed, before the HTTP exchange.
+                dial_failed_.store(message->errorInfo.http_status == 0 &&
+                    message->errorInfo.reason.rfind("Unable to connect to ", 0) == 0);
                 http_status_.store(message->errorInfo.http_status);
                 closed_.store(true);
             } else if (message->type == ix::WebSocketMessageType::Close) {
+                idle_shutdown_.store(message->closeInfo.code == 1013 &&
+                                     message->closeInfo.reason == "axentd idle shutdown");
                 closed_.store(true);
             } else if (message->type == ix::WebSocketMessageType::Message && !closed()) {
                 std::lock_guard<std::mutex> lock(mutex_);
@@ -98,6 +109,8 @@ public:
         }
     }
 
+    bool dial_failed() const { return dial_failed_.load(); }
+    bool idle_shutdown() const { return idle_shutdown_.load(); }
     bool closed() const { return closed_.load(); }
     // IX delivers text and Close in order on its worker. A response may have
     // entered the queue between the SDK's last poll and its cancellation check.
@@ -149,6 +162,8 @@ private:
     ix::WebSocket socket_;
     axtp::IByteSink* sink_ = nullptr;
     std::atomic<bool> closed_{false};
+    std::atomic<bool> dial_failed_{false};
+    std::atomic<bool> idle_shutdown_{false};
     std::atomic<int> http_status_{0};
     bool net_initialized_ = false;
     std::size_t sends_ = 0;
@@ -156,6 +171,18 @@ private:
     std::deque<std::string> incoming_;
     std::size_t queued_bytes_ = 0;
 };
+
+axtp::RpcPayload empty_request(std::uint32_t method_id, const char* method)
+{
+    axtp::RpcPayload request;
+    request.methodOrEventId = method_id;
+    request.encoding = axtp::RpcEncoding::Json;
+    request.bodyEncoding = axtp::bodyEncodingForRpcEncoding(request.encoding);
+    request.meta.sourceProtocol = axtp::SourceProtocol::JsonRpc;
+    request.meta.jsonMethodOrEventName = method;
+    request.body = {'{', '}'};
+    return request;
+}
 
 bool unauthorized(Error code)
 {
@@ -198,6 +225,13 @@ void Client::close()
 
 Result Client::connect(const std::string& url, const std::string& source_endpoint, Milliseconds timeout)
 {
+    bool dial_failed = false;
+    return connect_session(url, source_endpoint, timeout, dial_failed);
+}
+
+Result Client::connect_session(const std::string& url, const std::string& source_endpoint, Milliseconds timeout,
+                               bool& dial_failed)
+{
     close();
     if (!supported_url(url) || source_endpoint.empty() || timeout.count() <= 0) {
         return failure(Failure::InvalidArgument, "invalid_argument",
@@ -217,6 +251,10 @@ Result Client::connect(const std::string& url, const std::string& source_endpoin
     options.cancelled = [&] { return session->socket->closed_and_drained(); };
     const auto ready = session->runtime.ensureAppReady(std::move(options));
     if (!ready.ok) {
+        dial_failed = session->socket->dial_failed();
+        if (session->socket->idle_shutdown()) {
+            return failure(Failure::Connection, "idle_shutdown", "axentd is stopping after idle", "not_sent", true);
+        }
         const auto http = session->socket->http_status();
         if (http == 401 || http == 403 || unauthorized(ready.statusCode)) {
             return failure(Failure::Forbidden, "forbidden", "connection authorization failed");
@@ -228,6 +266,104 @@ Result Client::connect(const std::string& url, const std::string& source_endpoin
     return {};
 }
 
+Result Client::connect_local_host(const std::string& url, const std::string& source_endpoint,
+                                  detail::Deadline deadline, bool system_service)
+{
+    const auto remaining = [&] {
+        return std::chrono::duration_cast<Milliseconds>(deadline - std::chrono::steady_clock::now());
+    };
+    if (remaining().count() <= 0)
+        return failure(Failure::Connection, "timeout", "local connection deadline expired");
+    bool dial_failed = false;
+    auto result = connect_session(url, source_endpoint, remaining(), dial_failed);
+    if (!result.ok()) {
+        if (dial_failed)
+            return failure(Failure::Connection, "dial_failed", "TCP connection was not established");
+        if (result.failure == Failure::Forbidden || result.code == "idle_shutdown") return result;
+        return failure(Failure::Connection, "incompatible_host", "listener did not complete the AXTP handshake");
+    }
+    auto request = empty_request(local_control::host_info_method_id, local_control::host_info_method);
+    axtp::sdk::CallOptions call;
+    call.timeout = remaining();
+    call.cancelled = [&] { return impl_->socket->closed_and_drained(); };
+    auto response = impl_->runtime.callRaw(std::move(request), std::move(call));
+    const auto host = nlohmann::json::parse(response.body.begin(), response.body.end(), nullptr, false);
+    if (response.meta.jsonSid == impl_->runtime.sessionSid() && !response.meta.endpoint.src &&
+        !response.meta.endpoint.dst && response.statusCode == Error::Success && host.is_object() &&
+        host.contains("service") && host["service"] == "axentd" && host.contains("apiVersion") &&
+        host["apiVersion"].is_number_integer() && host["apiVersion"] == local_control::api_version &&
+        host.contains("mode") && (host["mode"] == "service" || host["mode"] == "on_demand" ||
+                                 host["mode"] == "foreground") &&
+        host.contains("instanceId") && host["instanceId"].is_string() &&
+        !host["instanceId"].get_ref<const std::string&>().empty()) {
+        if (system_service && host["mode"] != "service") {
+            close();
+            return failure(Failure::Remote, "endpoint_in_use", "local endpoint belongs to a non-service axentd");
+        }
+        result.result_json = host.dump();
+        return result;
+    }
+    const bool idle = impl_->socket->idle_shutdown();
+    close();
+    if (idle) return failure(Failure::Connection, "idle_shutdown", "axentd is stopping after idle", "not_sent", true);
+    if (unauthorized(response.statusCode))
+        return failure(Failure::Forbidden, "forbidden", "axentd host identity query denied");
+    return failure(Failure::Connection, "incompatible_host", "local endpoint did not identify as compatible axentd");
+}
+
+Result Client::connect_local(const LocalOptions& options, const std::string& source_endpoint, Milliseconds timeout)
+{
+    using Clock = std::chrono::steady_clock;
+    using detail::PortState;
+    close();
+    if (options.port == 0 || timeout.count() <= 0 || options.idle_timeout.count() <= 0 ||
+        source_endpoint.empty() || (!options.daemon_executable.empty() && !options.daemon_executable.is_absolute())) {
+        return failure(Failure::InvalidArgument, "invalid_argument", "invalid local connection settings");
+    }
+    const auto deadline = Clock::now() + timeout;
+    const std::string url = "ws://127.0.0.1:" + std::to_string(options.port);
+    const auto remaining = [&] { return std::chrono::duration_cast<Milliseconds>(deadline - Clock::now()); };
+
+
+    // Connecting once on the hot path avoids an empty TCP probe against an
+    // already running host. Only pre-HTTP dial failure or the explicit idle
+    // handoff may progress to the OS refusal check and startup gate.
+    auto try_host = [&] { return connect_local_host(url, source_endpoint, deadline, options.system_service); };
+    auto may_check_port = [](const Result& result) {
+        return result.code == "dial_failed" || result.code == "idle_shutdown";
+    };
+    auto existing = try_host();
+    if (!may_check_port(existing)) return existing;
+    detail::ActivationLock activation;
+    bool lock_held = false;
+    bool started = false;
+    while (remaining().count() > 0) {
+        const auto state = detail::probe_loopback(options.port, deadline);
+        if (state == PortState::Indeterminate)
+            return failure(Failure::Connection, "connection_failed", "could not establish local listener state");
+        if (state == PortState::Listening) {
+            auto result = try_host();
+            if (!may_check_port(result)) return result;
+        } else if (!lock_held) {
+            if (!activation.acquire(options.port, deadline))
+                return failure(Failure::Connection, "activation_busy", "could not acquire local startup lock", "not_sent", true);
+            lock_held = true;
+            continue; // Probe again under the lock before starting any process.
+        } else if (!started && !activation.launch_pending()) {
+            if (options.system_service) {
+                auto result = detail::start_installed_service(deadline);
+                if (!result.ok()) return result;
+            } else {
+                auto error = activation.start_background_daemon(options);
+                if (!error.empty()) return failure(Failure::Connection, "activation_failed", std::move(error));
+            }
+            started = true;
+        }
+        std::this_thread::sleep_for(std::min(remaining(), Milliseconds(20)));
+    }
+    return failure(Failure::Connection, "startup_timeout", "local axentd did not become ready in time", "not_sent", true);
+}
+
 Result Client::device_info(const std::string& target_endpoint, Milliseconds timeout)
 {
     if (target_endpoint.empty() || timeout.count() <= 0) {
@@ -236,15 +372,9 @@ Result Client::device_info(const std::string& target_endpoint, Milliseconds time
     if (!impl_ || impl_->socket->closed()) {
         return failure(Failure::Connection, "not_connected", "AXTP connection is closed", "not_sent", true);
     }
-    axtp::RpcPayload request;
-    request.methodOrEventId = static_cast<std::uint32_t>(axtp::MethodId::DeviceGetInfo);
-    request.encoding = axtp::RpcEncoding::Json;
-    request.bodyEncoding = axtp::bodyEncodingForRpcEncoding(request.encoding);
-    request.meta.sourceProtocol = axtp::SourceProtocol::JsonRpc;
-    request.meta.jsonMethodOrEventName = "device.getInfo";
+    auto request = empty_request(static_cast<std::uint32_t>(axtp::MethodId::DeviceGetInfo), "device.getInfo");
     request.meta.endpoint.src = impl_->source_endpoint;
     request.meta.endpoint.dst = target_endpoint;
-    request.body = {'{', '}'};
     axtp::sdk::CallOptions options;
     options.timeout = timeout;
     options.cancelled = [&] { return impl_->socket->closed_and_drained(); };

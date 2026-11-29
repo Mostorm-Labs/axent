@@ -1,4 +1,6 @@
+#include <atomic>
 #include <chrono>
+#include <future>
 #include <iostream>
 #include <memory>
 #include <mutex>
@@ -53,6 +55,10 @@ public:
         require(request.method == "device.getInfo", "wrong method");
         require(request.source_endpoint_id == "endpoint/test", "wrong source");
         require(request.destination_endpoint_id == "endpoint/" + request.device_id, "wrong physical binding");
+        if (hold_submission.exchange(false)) {
+            admitted.set_value();
+            release.get_future().wait_for(2s);
+        }
         std::lock_guard<std::mutex> lock(mutex_);
         calls_.push_back(request.device_id);
         return axent::make_completed_control_operation(
@@ -71,6 +77,9 @@ public:
         std::lock_guard<std::mutex> lock(mutex_);
         return calls_;
     }
+
+    std::atomic<bool> hold_submission{false};
+    std::promise<void> admitted, release;
 
 private:
     mutable std::mutex mutex_;
@@ -105,6 +114,21 @@ void run()
     require(!client.device_info("endpoint/absent", 3s).ok(), "unknown device accepted");
     require(physical->calls() == std::vector<std::string>{"right", "left", "right"},
             "each successful request must reach exactly one selected adapter binding");
+
+    // Existing embedded callers may implement a non-thread-safe adapter
+    // submission hook. Different cold opens can overlap, but a concurrent
+    // entry to the hook still returns Busy immediately.
+    physical->hold_submission = true;
+    auto submitting = std::async(std::launch::async, [&] {
+        return host.call_endpoint({"endpoint/test", "endpoint/left", "device.getInfo", {}})->wait();
+    });
+    require(physical->admitted.get_future().wait_for(1s) == std::future_status::ready, "blocked submission");
+    const auto concurrent = host.call_endpoint({"endpoint/test", "endpoint/right", "device.getInfo", {}});
+    const auto immediate = concurrent->try_result();
+    physical->release.set_value();
+    require(submitting.get().status == axent::ControlStatus::Ok, "first submission should succeed");
+    require(immediate && immediate->status == axent::ControlStatus::Busy,
+            "concurrent submission must fail fast before entering the adapter");
 }
 } // namespace
 

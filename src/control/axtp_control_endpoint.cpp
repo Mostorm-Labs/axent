@@ -1,5 +1,6 @@
 #include "axent/control/axtp_control_endpoint.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -293,6 +294,13 @@ struct EndpointHandlerSlot {
             collect_pending_operations(operations);
         }
         cancel_operations(operations);
+    }
+
+    bool has_pending()
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        discard_finished_operations();
+        return !pending_operations.empty();
     }
 
 private:
@@ -676,6 +684,30 @@ struct AxtpControlEndpoint::Impl {
         return control::ControlStatus::success();
     }
 
+    bool close_admission_if_idle(std::chrono::milliseconds grace,
+                                 const std::function<bool()>& host_keeps_alive)
+    {
+        if (g_active_endpoint_worker == this || grace.count() < 0) return false;
+        std::unique_lock<std::mutex> cycle(worker_cycle_mutex, std::try_to_lock);
+        if (!cycle.owns_lock()) return false;
+        std::lock_guard<std::mutex> lifecycle(lifecycle_mutex);
+        if (lifecycle_state != LifecycleState::Running) return false;
+
+        std::scoped_lock queues(task_mutex, event_mutex);
+        // The route registry is sealed while running. Deferred operations can
+        // outlive their peer. Inspect them independently of the connection count.
+        const bool busy = !pending_tasks.empty() || !pending_events.empty() ||
+            std::any_of(registry->handlers.begin(), registry->handlers.end(), [](const auto& handler) {
+                return handler.endpoint_slot && handler.endpoint_slot->has_pending();
+            });
+        // Host and endpoint idle periods run concurrently. E.g. a finished
+        // device operation may keep the host alive until its own deadline.
+        const bool host_hold = host_keeps_alive && host_keeps_alive();
+        if (!transport->closeAdmissionIfIdle(grace, busy, host_hold)) return false;
+        running.store(false);
+        return true;
+    }
+
     control::ControlStatus post(control::ControlTask task)
     {
         if (!task) {
@@ -750,6 +782,8 @@ struct AxtpControlEndpoint::Impl {
         WorkerThreadMarker worker_marker(this);
         while (running.load()) {
             try {
+                std::lock_guard<std::mutex> cycle(worker_cycle_mutex);
+                if (!running.load()) break;
                 if (disconnect_requested.exchange(false) && transport) transport->disconnectClients();
                 if (adapter != nullptr && transport != nullptr) {
                     adapter->poll(*transport);
@@ -789,6 +823,7 @@ struct AxtpControlEndpoint::Impl {
             } catch (...) {
             }
         }
+        if (!tasks.empty()) transport->noteDispatchCompleted();
     }
 
     void send_pending_events()
@@ -816,6 +851,7 @@ struct AxtpControlEndpoint::Impl {
             event.body = bytes_from_json(pending.data, false);
             adapter->sendEvent(std::move(event));
         }
+        if (!events.empty()) transport->noteDispatchCompleted();
     }
 
     void cleanup_runtime() noexcept
@@ -831,6 +867,7 @@ struct AxtpControlEndpoint::Impl {
     }
 
     mutable std::mutex lifecycle_mutex;
+    std::mutex worker_cycle_mutex;
     std::condition_variable lifecycle_changed;
     LifecycleState lifecycle_state = LifecycleState::Stopped;
     std::shared_ptr<RegistrationRegistry> registry = std::make_shared<RegistrationRegistry>();
@@ -898,6 +935,12 @@ bool AxtpControlEndpoint::running() const noexcept
 std::uint16_t AxtpControlEndpoint::local_port() const noexcept
 {
     return impl_->local_port.load();
+}
+
+bool AxtpControlEndpoint::close_admission_if_idle(std::chrono::milliseconds grace,
+                                                  const std::function<bool()>& host_keeps_alive)
+{
+    return impl_->close_admission_if_idle(grace, host_keeps_alive);
 }
 
 control::ControlStatus AxtpControlEndpoint::post(control::ControlTask task)
