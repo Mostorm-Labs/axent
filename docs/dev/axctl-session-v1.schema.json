@@ -1,0 +1,55 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "axctl session v1 JSONL message",
+  "oneOf": [
+    { "$ref": "#/$defs/request" },
+    { "$ref": "#/$defs/success" },
+    { "$ref": "#/$defs/failure" }
+  ],
+  "$defs": {
+    "nonEmptyString": { "type": "string", "minLength": 1 },
+    "request": {
+      "type": "object",
+      "required": ["id", "target", "method", "params"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "$ref": "#/$defs/nonEmptyString" },
+        "target": { "$ref": "#/$defs/nonEmptyString" },
+        "method": { "$ref": "#/$defs/nonEmptyString" },
+        "params": { "type": "object" }
+      }
+    },
+    "success": {
+      "type": "object",
+      "required": ["id", "ok", "result"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "$ref": "#/$defs/nonEmptyString" },
+        "ok": { "const": true },
+        "result": { "type": "object" }
+      }
+    },
+    "failure": {
+      "type": "object",
+      "required": ["id", "ok", "error"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "$ref": "#/$defs/nonEmptyString" },
+        "ok": { "const": false },
+        "error": {
+          "type": "object",
+          "required": ["code", "delivery", "retryable"],
+          "additionalProperties": false,
+          "properties": {
+            "code": { "$ref": "#/$defs/nonEmptyString" },
+            "delivery": { "enum": ["not_sent", "completed", "unknown"] },
+            "retryable": { "type": "boolean" },
+            "message": { "type": "string" }
+          },
+          "if": { "properties": { "delivery": { "const": "unknown" } } },
+          "then": { "properties": { "retryable": { "const": false } } }
+        }
+      }
+    }
+  }
+}
