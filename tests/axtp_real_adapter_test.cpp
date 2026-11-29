@@ -728,6 +728,7 @@ int main()
     options.reportId = 0x05;
     auto mapped_options =
         axent::testing::AxtpAdapterTestSeam::hid_options_from_selector(na20_selector());
+    require(!mapped_options.sharedOpen, "existing AXTP consumers retain their HID open mode by default");
     require(mapped_options.vendorId == 0x0581, "mapped VID mismatch");
     require(mapped_options.productId == 0x2582, "mapped PID mismatch");
     require(mapped_options.usagePage == 0x0081, "mapped usage page mismatch");
@@ -1048,6 +1049,7 @@ int main()
     }
 
     auto session_config = defaults;
+    session_config.selector.shared_open = true;
     session_config.enable_media = false;
     session_config.enable_session_health_probe = false;
     std::vector<ScriptedAxtpTransport*> session_transports;
@@ -1055,6 +1057,7 @@ int main()
     int session_transport_factory_calls = 0;
     auto session_adapter = axent::testing::AxtpAdapterTestSeam::make(
         session_config, [&](const axent::transport::HidTransportOptions& options) {
+        require(options.sharedOpen, "each real AXTP device context inherits the requested shared HID open");
         ++session_transport_factory_calls;
         auto transport = std::make_unique<ScriptedAxtpTransport>();
         session_transports.push_back(transport.get());

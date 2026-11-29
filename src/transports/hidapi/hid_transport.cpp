@@ -2,6 +2,9 @@
 
 #include <algorithm>
 #include <cwchar>
+#if defined(__APPLE__)
+#include <hidapi_darwin.h>
+#endif
 #include <exception>
 #include <hidapi.h>
 #if defined(_WIN32)
@@ -15,7 +18,10 @@ extern "C" {
 #include <hidpi.h>
 }
 #endif
+#include <iomanip>
 #include <limits>
+#include <map>
+#include <tuple>
 #include <mutex>
 #include <sstream>
 #include <stdexcept>
@@ -296,6 +302,61 @@ HidReportLengths readWindowsReportLengths(const std::string& path) {
 }
 #endif
 
+// Count the input/output bits of the selected HID report. Device-wide maxima
+// can belong to an unrelated collection or a different report ID.
+HidReportLengths selectedReportLengths(hid_device* handle, unsigned reportId) {
+    unsigned char descriptor[HID_API_MAX_REPORT_DESCRIPTOR_SIZE];
+    const int size = hid_get_report_descriptor(handle, descriptor, sizeof(descriptor));
+    if (size <= 0) return {};
+    struct Globals { unsigned id = 0, bits = 0, count = 0; } globals;
+    std::vector<Globals> saved;
+    std::size_t inBits = 0, outBits = 0;
+    for (int i = 0; i < size;) {
+        const auto item = descriptor[i++];
+        if (item == 0xfe) {
+            if (i + 2 > size) return {};
+            const auto n = descriptor[i];
+            i += 2 + n;
+            if (i > size) return {};
+            continue;
+        }
+        int n = item & 3;
+        if (n == 3) n = 4;
+        if (i + n > size) return {};
+        unsigned value = 0;
+        for (int j = 0; j != n; ++j) value |= unsigned(descriptor[i++]) << (8 * j);
+        switch (item & 0xfc) {
+        case 0x74: globals.bits = value; break;
+        case 0x84: globals.id = value; break;
+        case 0x94: globals.count = value; break;
+        case 0xa4: saved.push_back(globals); break;
+        case 0xb4:
+            if (saved.empty()) return {};
+            globals = saved.back(); saved.pop_back(); break;
+        case 0x80: case 0x90:
+            if (globals.id == reportId) {
+                auto& bits = (item & 0xfc) == 0x80 ? inBits : outBits;
+                const auto added = std::uint64_t(globals.bits) * globals.count;
+                if (added > 65536 * 8 || bits + added > 65536 * 8) return {};
+                bits += static_cast<std::size_t>(added);
+            }
+            break;
+        }
+    }
+    return {inBits ? 1 + (inBits + 7) / 8 : 0, outBits ? 1 + (outBits + 7) / 8 : 0, 0};
+}
+
+bool sameInterface(hid_device* handle, const HidTransportOptions& options) {
+    for (auto d = hid_get_device_info(handle); d; d = d->next)
+        if (d->path && d->path == options.devicePath && d->vendor_id == options.vendorId &&
+            d->product_id == options.productId && d->bus_type == HID_API_BUS_USB &&
+            (options.interfaceNumber < 0 || d->interface_number == options.interfaceNumber) &&
+            d->usage_page == options.usagePage &&
+            d->usage == options.usage && wideToUtf8(d->serial_number) == options.serialNumber)
+            return true;
+    return false;
+}
+
 class HidApiBackend : public IHidBackend {
 public:
     ~HidApiBackend() override {
@@ -306,6 +367,7 @@ public:
         close();
 
         std::string pathToOpen = options.devicePath;
+        if (options.requireExactInterface && pathToOpen.empty()) return false;
         if (pathToOpen.empty() && hasUsageFilter(options)) {
             const auto resolvedPath = resolveHidPathFromFilters(options);
             if (!resolvedPath.has_value()) {
@@ -315,12 +377,28 @@ public:
             pathToOpen = *resolvedPath;
         }
 
+#if defined(__linux__)
+        // libusb can detach the kernel driver. A shared Linux open uses
+        // a hidraw device node, including when a serial selector resolved it.
+        if (options.sharedOpen && pathToOpen.rfind("/dev/hidraw", 0) != 0) {
+            setLastError("shared HID open requires a Linux hidraw interface");
+            return false;
+        }
+#endif
         std::string initError;
         if (!_apiLifetime.acquire(initError)) {
             setLastError(std::move(initError));
             return false;
         }
 
+#if defined(__APPLE__)
+        // HIDAPI exposes the Darwin sharing option as a global. Serialize all
+        // Axent opens and restore the caller's setting before another can open.
+        static std::mutex darwinOpens;
+        std::lock_guard<std::mutex> openLock(darwinOpens);
+        const int previousExclusive = hid_darwin_get_open_exclusive();
+        if (options.sharedOpen) hid_darwin_set_open_exclusive(0);
+#endif
         if (!pathToOpen.empty()) {
             _handle = hid_open_path(pathToOpen.c_str());
         } else {
@@ -332,6 +410,9 @@ public:
             }
             _handle = hid_open(options.vendorId, options.productId, serialPtr);
         }
+#if defined(__APPLE__)
+        if (options.sharedOpen) hid_darwin_set_open_exclusive(previousExclusive);
+#endif
         if (_handle == nullptr) {
             if (!pathToOpen.empty()) {
                 setLastError("hid_open_path failed for path=" + pathToOpen);
@@ -345,6 +426,15 @@ public:
 #if defined(_WIN32)
         _reportLengths = pathToOpen.empty() ? HidReportLengths{} : readWindowsReportLengths(pathToOpen);
 #endif
+        _exactInterface = options.requireExactInterface;
+        if (_exactInterface) {
+            if (!sameInterface(_handle, options)) {
+                setLastError("selected HID descriptor changed");
+                close();
+                return false;
+            }
+            _reportLengths = selectedReportLengths(_handle, _reportId);
+        }
         hid_set_nonblocking(_handle, 0);
 #if defined(_WIN32)
         hid_winapi_set_write_timeout(_handle, options.writeTimeoutMs);
@@ -358,9 +448,7 @@ public:
             hid_close(_handle);
             _handle = nullptr;
         }
-#if defined(_WIN32)
         _reportLengths = {};
-#endif
         _apiLifetime.release();
     }
 
@@ -394,7 +482,11 @@ public:
         }
         setLastError({});
 #if defined(_WIN32) || defined(__APPLE__)
-        if (_reportId == 0 && read > 0) {
+        constexpr bool normalizeUnnumbered = true;
+#else
+        const bool normalizeUnnumbered = _exactInterface;
+#endif
+        if (normalizeUnnumbered && _reportId == 0 && read > 0) {
             const auto readSize = static_cast<std::size_t>(read);
             if (readSize < size) {
                 std::move_backward(data, data + readSize, data + readSize + 1);
@@ -402,7 +494,6 @@ public:
                 return readSize + 1;
             }
         }
-#endif
         return static_cast<std::size_t>(read);
     }
 
@@ -425,6 +516,7 @@ private:
     HidApiReference _apiLifetime;
     std::uint8_t _reportId = 0;
     HidReportLengths _reportLengths;
+    bool _exactInterface = false;
     mutable std::mutex _lastErrorMutex;
     std::string _lastError;
 };
@@ -473,6 +565,7 @@ static std::vector<HidDeviceInfo> nativeScanHidDevices(std::uint16_t vendorId, s
 struct HidDiscoveryRound::State {
     Enumerate enumerate;
     std::vector<HidDeviceInfo> snapshot;
+    std::map<std::tuple<std::uint16_t, std::uint16_t, std::string>, std::string> unique_paths;
     std::exception_ptr failure;
     bool sampled = false;
 };
@@ -489,6 +582,19 @@ HidDiscoveryRound::HidDiscoveryRound(Enumerate enumerate) : previous_(current_) 
 
 HidDiscoveryRound::~HidDiscoveryRound() { current_ = previous_; }
 
+std::string HidDiscoveryRound::physical_endpoint(std::uint16_t vendor, std::uint16_t product,
+                                                const std::string& serial, const std::string& path)
+{
+    if (!current_ || current_->failure || path.empty() || serial.empty()) return {};
+    const auto it = current_->unique_paths.find({vendor, product, serial});
+    if (it == current_->unique_paths.end() || it->second != path) return {};
+    std::ostringstream id;
+    id << "endpoint/usb/" << std::hex << std::setfill('0') << std::setw(4) << vendor << '-'
+       << std::setw(4) << product << '-';
+    for (const unsigned char byte : serial) id << std::setw(2) << static_cast<unsigned>(byte);
+    return id.str();
+}
+
 std::vector<HidDeviceInfo> scanHidDevices(std::uint16_t vendorId, std::uint16_t productId) {
     auto* round = HidDiscoveryRound::current_;
     if (!round) return nativeScanHidDevices(vendorId, productId);
@@ -496,6 +602,12 @@ std::vector<HidDeviceInfo> scanHidDevices(std::uint16_t vendorId, std::uint16_t 
         round->sampled = true;
         try {
             round->snapshot = round->enumerate ? round->enumerate() : nativeScanHidDevices(0, 0);
+            for (const auto& d : round->snapshot) {
+                if (d.serialNumber.empty()) continue;
+                const auto key = std::make_tuple(d.vendorId, d.productId, d.serialNumber);
+                auto [it, inserted] = round->unique_paths.emplace(key, d.path);
+                if (d.busType != "usb" || (!inserted && it->second != d.path)) it->second.clear();
+            }
         } catch (...) {
             round->failure = std::current_exception();
         }
@@ -537,7 +649,7 @@ void HidTransport::open() {
         return;
     }
     if (_backend == nullptr) {
-        _backend = makeDefaultBackend();
+        _backend = makeHidApiBackend();
     }
     const bool opened = _backend != nullptr && _backend->open(_options);
     _open.store(opened);
@@ -660,7 +772,7 @@ HidTransportStats HidTransport::stats() const {
     return current;
 }
 
-std::unique_ptr<IHidBackend> HidTransport::makeDefaultBackend() const {
+std::unique_ptr<IHidBackend> makeHidApiBackend() {
     return std::make_unique<HidApiBackend>();
 }
 

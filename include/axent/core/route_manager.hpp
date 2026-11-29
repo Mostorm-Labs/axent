@@ -13,6 +13,7 @@ struct RouteTarget {
     std::string device_id;
     std::string endpoint_id;
     EndpointDeliveryMode endpoint_delivery_mode = EndpointDeliveryMode::LocalProjection;
+    std::uint64_t binding_generation = 0;
 };
 
 enum class RouteResolutionStatus {
@@ -44,6 +45,7 @@ public:
     // Resolve either an endpoint ID (preferred) or a legacy device selector.
     std::optional<RouteTarget> resolve(const std::string& destination) const;
     std::vector<DeviceSnapshot> list_devices() const;
+    BindingInventory binding_inventory() const { return devices_.binding_inventory(); }
 
 private:
     const DeviceManager& devices_;

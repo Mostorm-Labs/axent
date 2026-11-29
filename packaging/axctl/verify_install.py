@@ -34,6 +34,7 @@ def verify(cmake, build, config):
         subprocess.run(install, cwd=work, check=True, timeout=60)
         share = prefix / "share" / "axctl"
         manifest = read_json(share / "manifest.json")
+        assert manifest["deviceRoutingVersion"] == 1
         assert manifest["axentVersion"] and manifest["cliSchemaVersion"] == 1
         assert manifest["runtime"]["version"] and manifest["axtpSpec"]["tag"]
         revision = manifest["runtime"]["commit"]

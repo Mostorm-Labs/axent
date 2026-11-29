@@ -42,9 +42,43 @@ scan_interval_ms = 2000
 devices_csv = "catalogs/axdp/devices.csv"
 ```
 
-CSV 路径相对于 TOML 文件，列名为 `vendorId`、`productId`，值使用十进制。部署方提供对应设备的名单。扫描失败时沿用上次成功的设备清单，日志会记录适配器错误及恢复。看到设备只表示找到了匹配接口。当前发行配置支持 AXDP 发现，AXDP 真机读写安排在阶段 E。设备侧明确拒绝已注册的 AXTP 方法时，调用结果为 `not_supported`。
+CSV 路径相对于 TOML 文件，列名为 `vendorId`、`productId`，值使用十进制。部署方提供对应设备的名单。扫描失败时沿用上次成功的设备清单，日志会记录适配器错误及恢复。看到设备只表示找到了匹配接口。启用 AXDP 名单后，daemon 通过随包 Alpha/Beta SDK 执行设备身份、提示音量及人体检测屏蔽的读写。身份查询是只读方法。设备侧明确拒绝已注册的 AXTP 方法时，调用结果为 `not_supported`。
 
 同一回环端点服务本机原生 WebSocket 客户端，拒绝浏览器页面发来的 Origin。默认权限为设备读取。部署者可在显式启动 `axentd --control axtp-ws` 时加 `--allow-device-writes`，对该端点所有获准连接的本机程序开放适配器已登记的普通写方法。固件维护及需要专属流会话的操作保留各自入口。远程认证和加密入口属于后续部署工作。
+
+## 同一设备使用多个适配器
+
+随包 manifest 与运行中的 `axent.getHostInfo` 均提供 `deviceRoutingVersion: 1`。旧版 daemon 缺少此字段；需要精确限定适配器时请连接支持该版本的 daemon。
+
+`devices[].endpointId` 是发起调用的逻辑地址。`bindings[]` 中的 `adapter`、`deviceId` 和原生 `endpointId` 标识具体接口，每个绑定单独报告在线状态和扫描状态。`groupingSource` 为 `configuration`、`verified_physical_id` 或 `adapter_endpoint`。保留原生地址的绑定仍可独立寻址，并与其逻辑地址共用设备队列。
+
+部署者可以把同一设备的多个接口映射到一个逻辑地址。先用 `axctl devices --json` 取得两个绑定的 `deviceId`。在 TOML 添加 `[routing]` 表和 `devices_file = "device-bindings.json"`，文件路径相对于 TOML。下面是该 JSON 文件的完整结构，尖括号中的文本需替换为观测值。
+
+```json
+{
+  "devices": [{
+    "endpointId": "endpoint/room-a",
+    "bindings": [
+      {"adapter": "axtp", "deviceId": "<AXTP 绑定的 deviceId>"},
+      {"adapter": "axdp", "deviceId": "<AXDP 绑定的 deviceId>"}
+    ],
+    "preferredAdapters": {"device.getInfo": "axtp"}
+  }]
+}
+```
+
+映射在启动时生效。显式映射优先于适配器提供的物理身份。同一轮完整 USB 枚举中，只有非空序列号与 VID/PID 对应唯一 HID 路径时，两种 USB 适配器才据此报告共享身份。同型设备、匿名接口、重复序列号或多路径复合设备应按各绑定记录核对；需合并时采用部署映射。
+
+```sh
+axctl methods endpoint/room-a --json
+axctl info endpoint/room-a --json
+axctl info endpoint/room-a --adapter axdp --json
+axctl call endpoint/room-a axdp.getPromptToneVolume --json
+```
+
+`methods` 在每条方法上列出 `adapter`、`callable` 和 `selected`。同名方法可能出现多条；`selected` 说明按本次限定或部署偏好会选到哪条。显式限定、方法偏好、唯一在线候选依次用于选路。仍有歧义或已知契约不兼容时，通用调用返回 `ambiguous_route`、`not_sent` 以及 `error.candidates`。用 `describe <method> --target <endpoint> --adapter <name>` 对照定义，确认后发出明确限定的新调用。已提交的写入不会因超时、断连或其他协议可用而自动重发。
+
+启用写入的测试 Host 可以用 `axctl call endpoint/room-a axdp.setPromptToneVolume --params-file volume.json --json` 设置提示音量。参数文件形如 `{"volume":20}`。写入成功需收到 SDK 确认，实际值可以再读回。AXDP 协议的回复没有独立调用 ID。已发送的操作丢失回包后，该连接上的同一操作码会被阻止再次发送，即使空闲句柄已经重开。观察到设备拔出、重新接入后才开始新一代连接；其它操作码和其它设备仍可调用。已收到的 SDK 错误、SDK 等候期满及客户端先达到端到端期限是不同的状态。SDK 的默认响应等待上限为 2000 毫秒，且受本次调用剩余期限约束。遇到 `delivery: "unknown"` 时先核实设备状态。
 
 ## 找到设备和可调用的方法
 
@@ -53,7 +87,7 @@ CSV 路径相对于 TOML 文件，列名为 `vendorId`、`productId`，值使用
 | 命令 | 如何使用输出 |
 | --- | --- |
 | `axctl devices --json` | 读取 daemon 后台扫描的最新设备快照，按在线状态和 Endpoint 选择具体实例；多台同款设备可有相同 VID/PID。 |
-| `axctl methods <endpoint> --json` | 读取所选目标绑定的适配器及其候选方法，核对定义来源、作用域与权限。 |
+| `axctl methods <endpoint> --json` | 读取目标各在线绑定的候选方法，可用 `--adapter <name>` 限定适配器，核对定义来源、作用域与权限。 |
 | `axctl describe <method> --json` | 读取该版本的方法说明、参数和结果 schema、读写副作用及幂等性。可加 `--target <endpoint>` 选择该设备的定义；同名但契约冲突时必须指定目标。 |
 | `axctl info <endpoint> --json` | 对支持标准 `device.getInfo` 的 Endpoint 读取设备信息。结果按该版本的方法 schema 解释。 |
 | `axctl call <endpoint> <method> --params-file <file> --json` | 从 UTF-8 文件读取一个 JSON 参数对象，通过校验后提交。 |
@@ -73,9 +107,9 @@ CSV 路径相对于 TOML 文件，列名为 `vendorId`、`productId`，值使用
 | 方法 | 私有 ID | 路由与参数 |
 | --- | --- | --- |
 | `axent.listDevices` | `0x7fa1` | 省略 `m`，`params={}`。返回 `devices` 数组。 |
-| `axent.listMethods` | `0x7fa2` | 省略 `m`，传 `{"target":"endpoint/mock-primary"}`。返回 `methods` 数组。 |
-| `axent.describeMethod` | `0x7fa3` | 省略 `m`，传 `method` 和可选 `target`。|
-| `axent.call` | `0x7fa4` | 在 `m.src`、`m.dst` 指定调用方和目标；传方法名、参数对象、剩余毫秒数（1–60000）。 |
+| `axent.listMethods` | `0x7fa2` | 省略 `m`，传 `target` 和可选的 `adapter`。返回 `methods` 数组。 |
+| `axent.describeMethod` | `0x7fa3` | 省略 `m`，传 `method` 和可选的 `target`、`adapter`。|
+| `axent.call` | `0x7fa4` | 在 `m.src`、`m.dst` 指定调用方和目标；传方法名、参数对象、剩余毫秒数（1–60000），可在外层 `d.params.adapter` 指定适配器。 |
 
 ```json
 {"sid":"<协商的 SID>","op":7,"m":{"src":"ep_agent","dst":"endpoint/mock-primary"},"d":{"id":42,"method":"axent.call","params":{"method":"status.get","params":{},"timeoutMs":3000}}}
@@ -87,7 +121,7 @@ CSV 路径相对于 TOML 文件，列名为 `vendorId`、`productId`，值使用
 
 启动 `axctl session --jsonl`，保持子进程的 stdin 和 stdout 打开。该进程复用一条 AXTP WebSocket 连接。JSON Lines 定义调用方与子进程之间的本地管道格式。直接连接 WebSocket 的客户端使用随包 AXTP profile。v1 会话内部处理 AXTP 事件，stdout 只交付请求的终态。`$defs.request`、`$defs.success`、`$defs.failure` 分别描述请求、成功和失败行。[随包 v1 JSON Schema](axctl-session-v1.schema.json)
 
-stdin 的每行是一个 UTF-8 JSON 对象，以换行结束。请求含 `id`、`target`、`method`、`params`，其中 `id` 是调用方生成的非空字符串，在整个会话中唯一。可选 `timeoutMs` 覆盖本行期限，取值 1–60000，从 CLI 接收整行开始计时。进程最多同时处理 8 条请求，满载时暂停读入。daemon 的设备操作还受限于每条真实 WS 连接 8 个在途请求、全局 64 个在途请求，以及每个设备 32 个排队请求。服务端准入已满时返回 `busy`。单行和参数文件各限 1 MiB，JSON 最深 128 层；单会话最多保存 65536 个唯一 ID，ID 文本最多共 8 MiB。为每个请求保存待处理记录，再写入并刷新管道。可以连续发出多个独立请求。同一设备按 Host 收到请求的顺序执行。后一项写入依赖前一项结果时，应等到前一条终态再提交。例中的两个目标代表夹具清单中不同的 Endpoint。
+stdin 的每行是一个 UTF-8 JSON 对象，以换行结束。请求含 `id`、`target`、`method`、`params`，其中 `id` 是调用方生成的非空字符串，在整个会话中唯一。可选字符串 `adapter` 只限定本行的协议绑定。可选 `timeoutMs` 覆盖本行期限，取值 1–60000，从 CLI 接收整行开始计时。进程最多同时处理 8 条请求，满载时暂停读入。daemon 的设备操作还受限于每条真实 WS 连接 8 个在途请求、全局 64 个在途请求，以及每个设备 32 个排队请求。服务端准入已满时返回 `busy`。单行和参数文件各限 1 MiB，JSON 最深 128 层；单会话最多保存 65536 个唯一 ID，ID 文本最多共 8 MiB。为每个请求保存待处理记录，再写入并刷新管道。可以连续发出多个独立请求。同一设备按 Host 收到请求的顺序执行。后一项写入依赖前一项结果时，应等到前一条终态再提交。例中的两个目标代表夹具清单中不同的 Endpoint。
 
 ```jsonl
 {"id":"read-1","target":"ep_left","method":"device.getInfo","params":{}}

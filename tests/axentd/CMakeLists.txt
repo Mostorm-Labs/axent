@@ -21,6 +21,13 @@ if(AXENT_NODE_EXECUTABLE)
 endif()
 
 if(TARGET axent::client)
+    add_executable(axentd_multibinding_test multibinding_control_test.cpp)
+    target_include_directories(axentd_multibinding_test PRIVATE "${PROJECT_SOURCE_DIR}/apps/axentd")
+    target_link_libraries(axentd_multibinding_test PRIVATE axentd_device_info axent::libaxent axent::client ixwebsocket::ixwebsocket)
+    axent_enable_warnings(axentd_multibinding_test)
+    add_test(NAME axentd_multibinding_test COMMAND axentd_multibinding_test)
+    set_tests_properties(axentd_multibinding_test PROPERTIES TIMEOUT 25)
+
     add_executable(axentd_info_routing_test info_routing_test.cpp)
     target_include_directories(axentd_info_routing_test PRIVATE "${PROJECT_SOURCE_DIR}/apps/axentd")
     target_link_libraries(axentd_info_routing_test PRIVATE axentd_device_info axent::libaxent axent::client)
@@ -30,6 +37,18 @@ if(TARGET axent::client)
 endif()
 
 if(TARGET axent::client AND TARGET axent::axtp_adapter_test_support)
+    if(TARGET axent::axdp_usb)
+        add_executable(axentd_dual_sdk_test dual_sdk_control_test.cpp)
+        target_include_directories(axentd_dual_sdk_test PRIVATE
+            "${PROJECT_SOURCE_DIR}/apps/axentd" "${PROJECT_SOURCE_DIR}/adapters/axdp")
+        target_link_libraries(axentd_dual_sdk_test PRIVATE axentd_device_info axent::client
+            axent::axdp_usb axent::axtp_adapter_test_support axent::transport_hidapi)
+        axent_enable_warnings(axentd_dual_sdk_test)
+        add_test(NAME axentd_dual_sdk_test
+            COMMAND axentd_dual_sdk_test "${CMAKE_CURRENT_BINARY_DIR}/dual-sdk-devices.csv")
+        set_tests_properties(axentd_dual_sdk_test PROPERTIES TIMEOUT 20)
+    endif()
+
     add_executable(axentd_session_cache_test session_cache_test.cpp)
     target_include_directories(axentd_session_cache_test PRIVATE "${PROJECT_SOURCE_DIR}/apps/axentd")
     target_link_libraries(axentd_session_cache_test PRIVATE axentd_device_info axent::client axent::axtp_adapter_test_support)
@@ -64,3 +83,13 @@ axent_enable_warnings(axentd_generic_call_test)
 add_test(NAME axentd_generic_call_test COMMAND axentd_generic_call_test)
 add_test(NAME axentd_admission_test COMMAND axentd_generic_call_test --admission)
 set_tests_properties(axentd_generic_call_test axentd_admission_test PROPERTIES TIMEOUT 20)
+
+if(TARGET axctl)
+    find_package(Python3 QUIET COMPONENTS Interpreter)
+    if(Python3_Interpreter_FOUND)
+        add_test(NAME axentd_device_groups_process
+            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/device_groups_process.py"
+                    "$<TARGET_FILE:axentd>" "$<TARGET_FILE:axctl>")
+        set_tests_properties(axentd_device_groups_process PROPERTIES TIMEOUT 20)
+    endif()
+endif()

@@ -32,6 +32,10 @@ public:
     using Enumerate = std::function<std::vector<HidDeviceInfo>()>;
     explicit HidDiscoveryRound(Enumerate enumerate = {});
     ~HidDiscoveryRound();
+    // Proof is available only in a sampled, complete scan. Different
+    // interface paths claiming the same serial require deployment mapping.
+    static std::string physical_endpoint(std::uint16_t vendor, std::uint16_t product,
+                                         const std::string& serial, const std::string& path);
     HidDiscoveryRound(const HidDiscoveryRound&) = delete;
     HidDiscoveryRound& operator=(const HidDiscoveryRound&) = delete;
 

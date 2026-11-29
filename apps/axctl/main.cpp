@@ -22,10 +22,10 @@ void print_help()
 {
     std::cout << "Usage: axctl [--connect <ws-url>] [--timeout-ms <1..60000>] <command>\n"
               << "  devices [--json]\n"
-              << "  methods <endpoint> [--json]\n"
-              << "  describe <method> [--target <endpoint>] [--json]\n"
-              << "  info <endpoint> [--json]\n"
-              << "  call <endpoint> <method> [--params-file <file>] [--json]\n"
+              << "  methods <endpoint> [--adapter <name>] [--json]\n"
+              << "  describe <method> [--target <endpoint>] [--adapter <name>] [--json]\n"
+              << "  info <endpoint> [--adapter <name>] [--json]\n"
+              << "  call <endpoint> <method> [--adapter <name>] [--params-file <file>] [--json]\n"
               << "  session --jsonl\n"
               << "  service start [--json]\n"
               << "Local queries reuse a running host or start axentd on demand (127.0.0.1:6061).\n"
@@ -47,7 +47,7 @@ bool local_setting(const char* name, int maximum, int& value)
 
 struct Options {
     std::vector<std::string> args;
-    std::optional<std::string> url, params_file, target;
+    std::optional<std::string> url, params_file, target, adapter;
     Milliseconds timeout{5000};
     bool help = false;
     bool json = false;
@@ -63,7 +63,8 @@ Options parse_options(int argc, char* argv[])
         if (token == "--help" || token == "-h") { options.help = true; return options; }
         if (token == "--json") { options.json = true; continue; }
         if (token == "--jsonl") { options.jsonl = true; continue; }
-        if (token == "--connect" || token == "--target" || token == "--params-file" || token == "--timeout-ms") {
+        if (token == "--connect" || token == "--target" || token == "--adapter" ||
+            token == "--params-file" || token == "--timeout-ms") {
             if (++i == argc || argv[i][0] == '\0' || argv[i][0] == '-') {
                 throw std::invalid_argument("expected a value for " + token);
             }
@@ -75,10 +76,12 @@ Options parse_options(int argc, char* argv[])
                 options.timeout = Milliseconds(ms);
                 timeout_set = true;
             } else {
-                auto& value = token == "--connect" ? options.url :
-                              token == "--target" ? options.target : options.params_file;
-                if (value) throw std::invalid_argument("duplicate option " + token);
-                value = argv[i];
+                auto* value = &options.params_file;
+                if (token == "--connect") value = &options.url;
+                if (token == "--target") value = &options.target;
+                if (token == "--adapter") value = &options.adapter;
+                if (value->has_value()) throw std::invalid_argument("duplicate option " + token);
+                *value = argv[i];
             }
         } else if (token.empty() || token.front() == '-') {
             throw std::invalid_argument("invalid argument: " + token);
@@ -105,6 +108,8 @@ Options parse_options(int argc, char* argv[])
     }
     if (options.params_file && name != "call") throw std::invalid_argument("--params-file is only valid for call");
     if (options.target && name != "describe") throw std::invalid_argument("--target is only valid for describe");
+    if (options.adapter && name != "methods" && name != "describe" && name != "info" && name != "call")
+        throw std::invalid_argument("--adapter is only valid for methods, describe, info or call");
     if (options.jsonl != (name == "session") || (options.jsonl && options.json)) {
         throw std::invalid_argument("session requires --jsonl and emits JSON Lines");
     }
@@ -181,8 +186,8 @@ int main(int argc, char* argv[])
         if (!result.ok() || args.front() == "service") return report(result, jsonl);
         if (jsonl) {
             return axent::cli::run_session([&](const auto& target, const auto& method,
-                                                const auto& body, auto timeout) {
-                return client.call(target, method, body, timeout);
+                                                const auto& body, auto timeout, const auto& adapter) {
+                return client.call(target, method, body, timeout, adapter);
             }, options.timeout, std::cin, std::cout, std::cerr);
         }
         const auto remaining = std::chrono::ceil<Milliseconds>(deadline - std::chrono::steady_clock::now());
@@ -193,10 +198,10 @@ int main(int argc, char* argv[])
             result.retryable = true;
             result.message = "command deadline expired before submission";
         } else if (args[0] == "devices") result = client.devices(remaining);
-        else if (args[0] == "methods") result = client.methods(args[1], remaining);
-        else if (args[0] == "describe") result = client.describe(args[1], remaining, options.target.value_or(""));
-        else if (args[0] == "info") result = client.device_info(args[1], remaining);
-        else result = client.call(args[1], args[2], params, remaining);
+        else if (args[0] == "methods") result = client.methods(args[1], remaining, options.adapter);
+        else if (args[0] == "describe") result = client.describe(args[1], remaining, options.target.value_or(""), options.adapter);
+        else if (args[0] == "info") result = client.device_info(args[1], remaining, options.adapter);
+        else result = client.call(args[1], args[2], params, remaining, options.adapter);
         return report(result, false);
     } catch (const std::invalid_argument& e) {
         return report(axent::cli::invalid_argument(e.what()), jsonl);

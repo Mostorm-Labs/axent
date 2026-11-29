@@ -20,3 +20,7 @@ scan_interval_ms = 2000
 # To enable AXDP USB discovery, supply the deployment's supported-device CSV.
 # [discovery.axdp]
 # devices_csv = "catalogs/axdp/devices.csv"
+
+# Optional mapping of stable adapter-local IDs to deployment endpoints.
+# [routing]
+# devices_file = "device-bindings.json"

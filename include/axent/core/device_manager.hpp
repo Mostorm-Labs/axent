@@ -5,7 +5,7 @@
 #include <string>
 #include <vector>
 
-#include "axent/core/types.hpp"
+#include "axent/core/device_group.hpp"
 
 namespace axent {
 
@@ -37,6 +37,8 @@ public:
     DeviceManager(DeviceManager&& other) noexcept;
     DeviceManager& operator=(DeviceManager&& other) noexcept;
 
+    bool configure_groups(std::vector<DeviceGroup> groups, std::string& error);
+    BindingInventory binding_inventory() const;
     DeviceUpsertResult upsert(DeviceSnapshot snapshot);
     // Reconcile one adapter's complete discovery result atomically. Missing
     // unrelated devices remain as offline history; stable non-empty Endpoint
@@ -66,6 +68,8 @@ private:
 
     mutable std::mutex mutex_;
     std::vector<DeviceSnapshot> devices_;
+    std::vector<DeviceGroup> groups_;
+    std::uint64_t next_generation_ = 1;
 };
 
 } // namespace axent

@@ -17,5 +17,6 @@ inline constexpr char call_method[] = "axent.call";
 inline constexpr std::uint16_t call_method_id = 0x7fa4;
 inline constexpr std::int32_t max_call_timeout_ms = 60000;
 inline constexpr unsigned api_version = 1;
+inline constexpr unsigned device_routing_version = 1;
 
 } // namespace axent::local_control

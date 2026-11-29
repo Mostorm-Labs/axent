@@ -1,5 +1,7 @@
 #include "axdp_usb_internal.hpp"
+#include "axent/adapters/axtp_adapter.hpp"
 #include "usb_catalog.hpp"
+#include "native_channel.hpp"
 #include "axent/core/control_operation_source.hpp"
 
 #include <algorithm>
@@ -26,6 +28,7 @@ struct MethodDefinition {
     const char* callback;
 };
 constexpr MethodDefinition definitions[] = {
+    {Method::GetDeviceInfo, "device.getInfo", false, false, "", "onGetDeviceInformation"},
     {Method::GetPromptVolume, "axdp.getPromptToneVolume", false, false, "volume", "onGetPromptToneVolume"},
     {Method::SetPromptVolume, "axdp.setPromptToneVolume", true, false, "volume", "onSetPromptToneVolume"},
     {Method::GetHumanDetectionBlind, "axdp.getHumanDetectionBlind", false, true, "enabled",
@@ -95,6 +98,8 @@ std::string attachment_prefix() {
 struct Binding {
     DeviceSnapshot snapshot;
     Descriptor device;
+    std::shared_ptr<NativeChannel> channel{};
+    std::shared_ptr<AttachmentFence> fence{};
 };
 
 ControlResult unsupported(bool unknown_write = false) {
@@ -192,9 +197,9 @@ struct DeadlineQueue {
 class UsbAdapter final : public Adapter {
 public:
     UsbAdapter(std::filesystem::path csv, Enumerate enumerate, std::map<Method, Submit> handlers,
-               Diagnostics trace)
+               Diagnostics trace, HidFactory native)
         : csv_(std::move(csv)), enumerate_(std::move(enumerate)), handlers_(std::move(handlers)),
-          trace_(std::move(trace)) {
+          trace_(std::move(trace)), native_(std::move(native)) {
         if (!handlers_.empty())
             timer_ = std::thread(run_timer, deadlines_);
     }
@@ -216,12 +221,22 @@ public:
     std::vector<Capability> capabilities() const override {
         Capability candidate{"axdp.usb", "axdp", true, "", {}, {}};
         for (const auto& def : definitions)
-            if (handlers_.count(def.method))
+            if (native_ || handlers_.count(def.method))
                 candidate.methods.push_back(
                     {def.name, def.write ? RiskLevel::Confirm : RiskLevel::Safe, true, def.write});
         return {std::move(candidate)};
     }
     std::vector<DeviceSnapshot> discover() override;
+    void release(const std::string& id) {
+        std::shared_ptr<NativeChannel> channel;
+        {
+            std::lock_guard<std::mutex> lock(deadlines_->mutex);
+            auto binding = bindings_.find(id);
+            if (binding != bindings_.end()) channel = std::move(binding->second.channel);
+            if (channel) channel->stop();
+        }
+        // Joining outside this lock lets completion observers re-enter the Host.
+    }
     ControlResult call(const std::string& id, const std::string& method, const Json& params) override {
         return call_async(id, method, params, {})->wait();
     }
@@ -237,6 +252,7 @@ private:
     Enumerate enumerate_;
     std::map<Method, Submit> handlers_;
     Diagnostics trace_;
+    HidFactory native_;
     UsbCatalog catalog_;
     const std::string attachment_prefix_ = attachment_prefix();
     std::uint64_t next_attachment_ = 0;
@@ -287,6 +303,8 @@ std::vector<DeviceSnapshot> UsbAdapter::discover() {
         if (!d.serialNumber.empty() && !ambiguous_serials_.count(serial)) {
             snapshot.id = "axdp-usb-" + serial;
             snapshot.endpoint_id = "endpoint/axdp/usb/" + serial;
+            snapshot.physical_endpoint_id = transport::HidDiscoveryRound::physical_endpoint(
+                d.vendorId, d.productId, d.serialNumber, d.path);
         } else {
             const auto attachment = serial + "/" + path;
             const auto found = anonymous_paths_.find(attachment);
@@ -309,6 +327,15 @@ std::vector<DeviceSnapshot> UsbAdapter::discover() {
             if (changed && op->claim())
                 retired.push_back(op);
         }
+        for (auto& [id, previous] : bindings_) {
+            auto current = next.find(id);
+            if (current != next.end() && previous.device.path == current->second.device.path) {
+                current->second.channel = std::move(previous.channel);
+                current->second.fence = std::move(previous.fence);
+            } else if (previous.channel) {
+                previous.channel->stop();
+            }
+        }
         bindings_.swap(next);
         anonymous_paths_.swap(anonymous);
     }
@@ -328,13 +355,25 @@ ControlOperationPtr UsbAdapter::call_async(const std::string& id, const std::str
     if (it == std::end(definitions))
         return make_completed_control_operation(unsupported());
     const auto handler = handlers_.find(it->method);
-    if (handler == handlers_.end())
+    if (!native_ && handler == handlers_.end())
         return make_completed_control_operation(
             {ControlStatus::Unavailable, {{"error", "AXDP SDK operation backend unavailable"}}});
     auto arg = input_value(params, *it);
-    if (it->write ? !arg : (!params.is_object() || !params.empty()))
+    const bool info_params = it->method == Method::GetDeviceInfo && params.is_object() &&
+        params.size() == 1 && params.contains("includeCapabilitySummary") && params["includeCapabilitySummary"].is_boolean();
+    if (it->write ? !arg : (!params.is_object() || (!params.empty() && !info_params)))
         return make_completed_control_operation(
             {ControlStatus::InvalidArgument, {{"error", "invalid AXDP parameters"}}});
+    if (native_) {
+        std::lock_guard<std::mutex> lock(deadlines_->mutex);
+        auto binding = bindings_.find(id);
+        if (binding == bindings_.end()) return make_completed_control_operation(
+            {ControlStatus::NotFound, {{"error", "AXDP device not found"}, {"delivery", "not_sent"}}});
+        auto& b = binding->second;
+        if (!b.fence) b.fence = std::make_shared<AttachmentFence>();
+        if (!b.channel) b.channel = make_channel(b.device, native_, b.fence);
+        return b.channel->submit(it->method, arg, options.deadline.value_or(Clock::now() + options.timeout));
+    }
     auto op = std::make_shared<Pending>();
     op->device = id;
     op->deadline = options.deadline.value_or(Clock::now() + options.timeout);
@@ -422,8 +461,8 @@ void UsbAdapter::run_timer(std::shared_ptr<DeadlineQueue> queue) {
 }
 } // namespace
 
-AdapterRegistration make_registration(std::filesystem::path csv, Enumerate enumerate,
-                                      std::map<Method, Submit> methods, Diagnostics trace) {
+static AdapterRegistration registration_for(std::filesystem::path csv, Enumerate enumerate,
+                                            std::map<Method, Submit> methods, Diagnostics trace, HidFactory native) {
     if (!enumerate)
         throw std::invalid_argument("AXDP USB enumeration source is required");
     AdapterRegistration registration;
@@ -431,22 +470,45 @@ AdapterRegistration make_registration(std::filesystem::path csv, Enumerate enume
     registration.binding_source = "usb_vid_pid_catalog";
     for (const auto& def : definitions) {
         auto handler = methods.find(def.method);
-        if (handler == methods.end())
+        if (!native && handler == methods.end())
             continue;
-        if (!handler->second)
+        if (!native && !handler->second)
             throw std::invalid_argument("empty AXDP SDK binding");
+        if (def.method == Method::GetDeviceInfo) {
+            const auto& standard = axtp_device_methods();
+            const auto descriptor = std::find_if(standard.begin(), standard.end(), [&](const auto& entry) {
+                return entry.name == def.name;
+            });
+            if (descriptor == standard.end()) throw std::logic_error("missing standard device.getInfo contract");
+            registration.methods.push_back(*descriptor);
+            continue;
+        }
         const auto schema = def.boolean ? "HumanDetectionBlind" : "PromptToneVolume";
         registration.methods.push_back({def.name, std::nullopt, def.write ? schema : "Empty",
                                         def.write ? "Acknowledgement" : schema, def.callback, public_contract(def)});
     }
-    registration.adapter = std::make_shared<UsbAdapter>(std::move(csv), std::move(enumerate),
-                                                        std::move(methods), std::move(trace));
+    auto adapter = std::make_shared<UsbAdapter>(std::move(csv), std::move(enumerate),
+                                                std::move(methods), std::move(trace), native);
+    registration.adapter = adapter;
+    if (native) {
+        registration.release_control_binding = [weak = std::weak_ptr<UsbAdapter>(adapter)](const std::string& id) {
+            if (auto module = weak.lock()) module->release(id);
+        };
+    }
     return registration;
+}
+AdapterRegistration make_registration(std::filesystem::path csv, Enumerate list,
+                                      std::map<Method, Submit> methods, Diagnostics trace) {
+    return registration_for(std::move(csv), std::move(list), std::move(methods), std::move(trace), {});
+}
+AdapterRegistration make_sdk_registration(std::filesystem::path csv, Enumerate list, HidFactory hid) {
+    if (!hid) throw std::invalid_argument("AXDP HID factory is required");
+    return registration_for(std::move(csv), std::move(list), {}, {}, std::move(hid));
 }
 } // namespace axent::axdp
 
 namespace axent {
 AdapterRegistration make_axdp_usb_registration(const std::filesystem::path& csv) {
-    return axdp::make_registration(csv, [] { return transport::scanHidDevices(); }, {});
+    return axdp::make_sdk_registration(csv, [] { return transport::scanHidDevices(); }, transport::makeHidApiBackend);
 }
 } // namespace axent

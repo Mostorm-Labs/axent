@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <map>
+#include <set>
 #include <tuple>
 #include <utility>
 
@@ -11,6 +12,8 @@ DeviceManager::DeviceManager(const DeviceManager& other)
 {
     std::lock_guard<std::mutex> lock(other.mutex_);
     devices_ = other.devices_;
+    groups_ = other.groups_;
+    next_generation_ = other.next_generation_;
 }
 
 DeviceManager& DeviceManager::operator=(const DeviceManager& other)
@@ -20,6 +23,8 @@ DeviceManager& DeviceManager::operator=(const DeviceManager& other)
     }
     std::scoped_lock lock(mutex_, other.mutex_);
     devices_ = other.devices_;
+    groups_ = other.groups_;
+    next_generation_ = other.next_generation_;
     return *this;
 }
 
@@ -27,6 +32,8 @@ DeviceManager::DeviceManager(DeviceManager&& other) noexcept
 {
     std::lock_guard<std::mutex> lock(other.mutex_);
     devices_ = std::move(other.devices_);
+    groups_ = std::move(other.groups_);
+    next_generation_ = other.next_generation_;
 }
 
 DeviceManager& DeviceManager::operator=(DeviceManager&& other) noexcept
@@ -36,7 +43,51 @@ DeviceManager& DeviceManager::operator=(DeviceManager&& other) noexcept
     }
     std::scoped_lock lock(mutex_, other.mutex_);
     devices_ = std::move(other.devices_);
+    groups_ = std::move(other.groups_);
+    next_generation_ = other.next_generation_;
     return *this;
+}
+
+bool DeviceManager::configure_groups(std::vector<DeviceGroup> groups, std::string& error)
+{
+    std::lock_guard lock(mutex_);
+    std::set<std::string> endpoints;
+    std::set<DeviceBindingKey> bindings;
+    for (const auto& group : groups) {
+        if (group.endpoint_id.empty() || group.bindings.empty() || !endpoints.insert(group.endpoint_id).second) {
+            error = "device group needs a unique endpoint and at least one binding";
+            return false;
+        }
+        std::set<std::string> adapters;
+        for (const auto& key : group.bindings) {
+            if (key.adapter.empty() || key.device_id.empty() || !bindings.insert(key).second) {
+                error = "empty or duplicate device binding";
+                return false;
+            }
+            adapters.insert(key.adapter);
+        }
+        for (const auto& [method, adapter] : group.preferred_adapters) {
+            if (method.empty() || !adapters.count(adapter)) {
+                error = "preferred method adapter is not in the device group";
+                return false;
+            }
+        }
+    }
+    for (const auto& d : detail::logical_devices(devices_, groups)) {
+        if (endpoints.count(d.endpoint_id) && d.conflict) {
+            error = "logical endpoint conflicts with another binding";
+            return false;
+        }
+    }
+    groups_ = std::move(groups);
+    error.clear();
+    return true;
+}
+
+BindingInventory DeviceManager::binding_inventory() const
+{
+    std::lock_guard lock(mutex_);
+    return {devices_, groups_};
 }
 
 DeviceUpsertResult DeviceManager::upsert(DeviceSnapshot snapshot)
@@ -53,12 +104,16 @@ DeviceUpsertResult DeviceManager::upsert_locked(
         return current.adapter == snapshot.adapter && current.id == snapshot.id;
     });
 
+    if (existing != devices_.end() && !snapshot.connection.online && snapshot.physical_endpoint_id.empty())
+        snapshot.physical_endpoint_id = existing->physical_endpoint_id;
+    const auto physical = detail::physical_endpoint(groups_, snapshot);
     if (!snapshot.endpoint_id.empty()) {
         const auto conflict = std::find_if(
             devices_.begin(), devices_.end(), [&](const auto& current) {
                 return (current.adapter != snapshot.adapter ||
                         current.id != snapshot.id) &&
                        current.endpoint_id == snapshot.endpoint_id &&
+                       (physical.empty() || detail::physical_endpoint(groups_, current) != physical) &&
                        (!allow_same_adapter_endpoint_conflicts ||
                         current.adapter != snapshot.adapter);
             });
@@ -68,6 +123,7 @@ DeviceUpsertResult DeviceManager::upsert_locked(
     }
 
     if (existing == devices_.end()) {
+        snapshot.binding_generation = next_generation_++;
         devices_.push_back(std::move(snapshot));
         return {DeviceUpsertStatus::Inserted};
     }
@@ -81,6 +137,8 @@ DeviceUpsertResult DeviceManager::upsert_locked(
         }
     }
 
+    snapshot.binding_generation = existing->connection.online != snapshot.connection.online ||
+        existing->physical_endpoint_id != snapshot.physical_endpoint_id ? next_generation_++ : existing->binding_generation;
     *existing = std::move(snapshot);
     return {binds_endpoint ? DeviceUpsertStatus::EndpointBound
                            : DeviceUpsertStatus::Refreshed};
@@ -123,7 +181,7 @@ std::vector<DeviceUpsertResult> DeviceManager::reconcile_discovery(
                         lhs.connection.last_change_reason,
                         lhs.status.health,
                         lhs.endpoint_id,
-                        lhs.endpoint_delivery_mode) ==
+                        lhs.endpoint_delivery_mode, lhs.physical_endpoint_id) ==
                std::tie(rhs.id,
                         rhs.adapter,
                         rhs.identity.vendor,
@@ -136,7 +194,7 @@ std::vector<DeviceUpsertResult> DeviceManager::reconcile_discovery(
                         rhs.connection.last_change_reason,
                         rhs.status.health,
                         rhs.endpoint_id,
-                        rhs.endpoint_delivery_mode);
+                        rhs.endpoint_delivery_mode, rhs.physical_endpoint_id);
     };
 
     std::map<DeviceKey, ClaimPlan> plans;
@@ -254,6 +312,7 @@ std::vector<DeviceUpsertResult> DeviceManager::reconcile_discovery(
 
     for (auto& device : devices_) {
         if (device.adapter == adapter && !is_current(device)) {
+            if (device.connection.online) device.binding_generation = next_generation_++;
             device.connection.online = false;
             device.connection.last_change_reason = missing_reason;
         }
@@ -270,6 +329,7 @@ void DeviceManager::mark_offline(const std::string& adapter,
         return current.adapter == adapter && current.id == id;
     });
     if (existing != devices_.end()) {
+        if (existing->connection.online) existing->binding_generation = next_generation_++;
         existing->connection.online = false;
         existing->connection.last_change_reason = reason;
     }
@@ -291,6 +351,7 @@ void DeviceManager::mark_offline(const std::string& id, const std::string& reaso
     if (existing == devices_.end()) {
         return;
     }
+    if (existing->connection.online) existing->binding_generation = next_generation_++;
     existing->connection.online = false;
     existing->connection.last_change_reason = reason;
 }

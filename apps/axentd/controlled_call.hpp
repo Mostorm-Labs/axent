@@ -22,7 +22,7 @@ public:
                    Clock::time_point deadline);
     ControlOperationPtr operation() const { return source_.operation(); }
     bool begin_submission();
-    void attach(ControlOperationPtr inner);
+    std::optional<ControlResult> wait_for_device(const ControlOperationPtr& inner);
     void finish(ControlResult result);
     void interrupt(bool timeout);
 
@@ -34,7 +34,6 @@ private:
     void complete_locked(ControlResult result, bool timeout);
     std::mutex mutex_;
     bool submitted_ = false;
-    ControlOperationPtr inner_;
     ControlOperationSource source_;
 };
 

@@ -37,6 +37,7 @@ public:
             device.adapter = provider_;
             device.endpoint_id = provider_ == "meter" ? id : provider_ + "/" + id;
             device.connection.online = true;
+            if (device.id == "first") device.physical_endpoint_id = verified_endpoint;
             devices.push_back(std::move(device));
         }
         return devices;
@@ -55,6 +56,8 @@ public:
             release.get_future().wait_for(3s);
         }
         if (request.params.contains("defer")) return deferred.operation();
+        if (request.params.contains("captureAddress")) return axent::make_completed_control_operation({
+            axent::ControlStatus::Ok, {{"dst", request.destination_endpoint_id}, {"id", request.device_id}}});
         return axent::make_completed_control_operation(call(request.device_id, request.method, request.params));
     }
     axent::ControlOperationSource deferred;
@@ -62,6 +65,7 @@ public:
     {
         throw std::logic_error("unregistered firmware route");
     }
+    std::string verified_endpoint;
     const std::string provider_;
     std::atomic<unsigned> calls{0};
     std::atomic<bool> fail{false}, empty{false}, wait{false};
@@ -81,6 +85,10 @@ void scoped_control_leases()
     }
     require(!host.acquire_session({"probe", "first", false}).acquired, "unqualified ambiguous ID must stay closed");
     auto a = host.acquire_control_session("probe", "left", "first");
+    std::string maintenance_reason;
+    auto unrelated = host.maintenance_lease_provider().try_acquire_maintenance("right/first", maintenance_reason);
+    require(a.acquired && static_cast<bool>(unrelated), "unrelated bindings sharing one local ID need independent maintenance");
+    unrelated.reset();
     auto b = host.acquire_control_session("probe", "right", "first");
     require(a.acquired && b.acquired && a.session_id != b.session_id, "both qualified bindings need distinct leases");
     require(host.call_endpoint({"src","right/first","meter.read",{}}, {}, a.session_id)->wait().body
@@ -98,6 +106,130 @@ void scoped_control_leases()
     require(host.call_endpoint({"src","right/first","meter.read",{}}, {}, b.session_id)->wait().status ==
                 axent::ControlStatus::Ok, "releasing left must preserve right binding");
     host.release_session(b.session_id, "complete right");
+}
+
+void grouped_control()
+{
+    using namespace axent;
+    std::map<DeviceBindingKey, unsigned> closes;
+    AxentHost host;
+    require(host.start(), "start grouped host");
+    auto left = std::make_shared<Meter>("left");
+    auto right = std::make_shared<Meter>("right");
+    std::string error;
+    for (const auto& module : {left, right}) {
+        AdapterRegistration registration{module, "1", {}};
+        for (const auto& name : {std::string("read"), std::string("preferred"), std::string("write"), std::string("different"), module->provider_}) {
+            auto contract = std::make_shared<AdapterMethodContract>();
+            contract->effect = name == "write" || (name == "different" && module == left) ? MethodEffect::Write : MethodEffect::Read;
+            registration.methods.push_back({name, {}, "Params", "Result", "reply", contract});
+        }
+        registration.release_control_binding = [&, provider = module->provider_](const auto& id) {
+            ++closes[{provider, id}];
+        };
+        require(host.register_adapter(std::move(registration), error), "register group module");
+    }
+    const DeviceGroup room{"room", {{"left","first"},{"right","first"}}, {{"preferred","right"},{"different","left"}}};
+    require(host.configure_device_groups({room}, error), "install group");
+    auto catalog = host.catalog_snapshot();
+    require(catalog.locate_device("room")->bindings.size() == 2 &&
+            catalog.locate_device("left/first")->endpoint_id == "room" &&
+            catalog.locate_device("left/first")->bindings.size() == 1, "group and native aliases");
+    require(catalog.select_method("room", "preferred").binding->adapter == "right" &&
+            catalog.select_method("room", "left").binding->adapter == "left" &&
+            catalog.select_method("room", "read", "right").binding->adapter == "right" &&
+            catalog.select_method("room", "read", "unknown").status == ControlStatus::NotFound, "method selection");
+    auto l = host.acquire_control_session("probe", "left", "first");
+    auto l2 = host.acquire_control_session("probe2", "left", "first");
+    auto r = host.acquire_control_session("probe", "right", "first");
+    require(l.acquired && l2.acquired && r.acquired && !host.configure_device_groups({}, error), "group pinned while active");
+    auto submit = [&](const std::string& endpoint, const std::string& method, const std::string& lease = {},
+                      const std::string& hint = {}, nlohmann::json params = nlohmann::json::object()) {
+        return host.call_endpoint({"src", endpoint, method, std::move(params)}, {}, lease, hint);
+    };
+    const auto ambiguous = submit("room", "read", l.session_id)->wait();
+    require(ambiguous.status == ControlStatus::InvalidArgument && ambiguous.body.value("code","") == "ambiguous_route" &&
+            ambiguous.body.at("candidates") == nlohmann::json({"left","right"}) && left->calls == 0 && right->calls == 0,
+            "ambiguous request never reaches either provider even with a pinned lease");
+    require(submit("room","preferred",l.session_id)->wait().body.value("delivery","") == "not_sent" &&
+            submit("room","preferred",r.session_id)->wait().status == ControlStatus::Ok && right->calls == 1,
+            "pinned lease must match preferred physical binding");
+    const auto address = submit("room","read",r.session_id,"right",{{"captureAddress",true}})->wait();
+    require(address.body.at("dst") == "right/first" && address.body.at("id") == "first",
+            "SDK receives its native Endpoint and scoped ID");
+    require(host.call(l.session_id,"read",{}).status == ControlStatus::Ok && left->calls == 1,
+            "legacy session calls keep the provider-local identity of their lease");
+    auto pending = submit("room","write",l.session_id,"left",{{"defer",true}});
+    require(!pending->ready() && submit("right/first","write",r.session_id)->wait().status == ControlStatus::Busy &&
+            right->calls == 1, "in-flight write locks grouped physical device across native aliases");
+    left->deferred.complete({ControlStatus::Ok, {}});
+    require(submit("room","write",r.session_id,"right")->wait().status == ControlStatus::Ok, "completed write releases group");
+    auto& maintenance = host.maintenance_lease_provider();
+    require(!maintenance.try_acquire_maintenance("room",error), "maintenance excludes grouped activity");
+    host.release_session(l.session_id,"done");
+    require(closes.empty(), "partial release must preserve active module handle");
+    host.release_session(l2.session_id,"done");
+    require(closes[{"left","first"}] == 1 && !maintenance.try_acquire_maintenance("left/first",error),
+            "native alias shares maintenance while final close scopes to one binding");
+    host.release_session(r.session_id,"done");
+    auto legacy_lock = maintenance.try_acquire_maintenance("first",error);
+    require(static_cast<bool>(legacy_lock) && !host.acquire_control_session("other","left","first").acquired,
+            "local maintenance ID resolves when every claimant shares one verified group");
+    legacy_lock.reset();
+    auto lock = maintenance.try_acquire_maintenance("right/first",error);
+    require(static_cast<bool>(lock) && !host.acquire_control_session("other","left","first").acquired &&
+            submit("room","left")->wait().status == ControlStatus::Busy,
+            "group maintenance excludes leased and direct endpoint calls");
+    ControlCommand raw;
+    raw.src = "legacy-client";
+    raw.dst = "room";
+    raw.method = "left";
+    require(host.broker().dispatch(raw).status == ControlStatus::Busy &&
+            host.broker().dispatch_async(raw)->wait().status == ControlStatus::Busy,
+            "embedded Broker dispatch must honor the same maintenance reservation");
+    lock.reset();
+    left->empty = true;
+    host.refresh_devices();
+    require(host.catalog_snapshot().select_method("room","read").binding->adapter == "right" &&
+            submit("room","read",{},"left")->wait().status == ControlStatus::Unavailable, "offline binding retires alone");
+    require(host.catalog_snapshot().select_method("room","different").ambiguous &&
+            submit("room","different")->wait().body.value("code","") == "ambiguous_route" &&
+            submit("room","different",{},"right")->wait().status == ControlStatus::Ok,
+            "an offline preferred write cannot implicitly fall back to an incompatible read");
+    require(host.acquire_control_session("final","right","first").acquired,"last binding remains available");
+    host.stop();
+    require(closes[{"right","first"}] == 2, "Host teardown closes remaining binding exactly once");
+
+    AxentHost evidence;
+    require(evidence.start(), "start verified identity host");
+    for (auto provider : {"a","b"}) {
+        auto meter = std::make_shared<Meter>(provider);
+        meter->verified_endpoint = "verified";
+        require(evidence.register_adapter({meter,"1",{{"read", {}, "Params", "Result", "reply"}}},error), "register verified identity");
+    }
+    const auto verified = evidence.catalog_snapshot();
+    require(verified.locate_device("verified")->bindings.size() == 2 &&
+            verified.select_method("verified","read").ambiguous &&
+            verified.locate_device("a/second")->bindings.size() == 1,
+            "only provider-vouched shared identities group bindings");
+
+    // A new online observation after unplug must bring its own identity
+    // evidence, even if the provider recycled its previous local address.
+    auto unplugged = verified.locate_device("a/first")->bindings.front();
+    auto old_lease = evidence.acquire_control_session("probe", "a", "first");
+    auto neighbor = evidence.acquire_control_session("probe", "b", "first");
+    unplugged.connection.online = false;
+    evidence.upsert_device(unplugged);
+    unplugged.connection.online = true;
+    unplugged.physical_endpoint_id.clear();
+    evidence.upsert_device(unplugged);
+    require(evidence.catalog_snapshot().locate_device("verified")->bindings.size() == 1 &&
+            evidence.catalog_snapshot().locate_device("a/first")->endpoint_id == "a/first",
+            "a replacement cannot inherit an absent verified identity");
+    const auto old = evidence.call_endpoint({"src","a/first","read",{}},{},old_lease.session_id)->wait();
+    require(old.status == ControlStatus::Unavailable && old.body.value("delivery","") == "not_sent" &&
+            evidence.call_endpoint({"src","b/first","read",{}},{},neighbor.session_id)->wait().status == ControlStatus::Ok,
+            "replugged physical handle invalidates only the retired lease");
 }
 
 void run()
@@ -198,6 +330,6 @@ void run()
 
 int main()
 {
-    try { scoped_control_leases(); run(); }
+    try { scoped_control_leases(); grouped_control(); run(); }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
 }

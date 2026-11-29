@@ -130,6 +130,7 @@ try {
     assert.equal(host.status.code, 0, 'local discovery must identify the daemon before accessing a device');
     assert.equal(host.result.service, 'axentd');
     assert.equal(host.result.apiVersion, 1);
+    assert.equal(host.result.deviceRoutingVersion, 1);
     assert.equal(host.result.mode, 'foreground');
     assert.equal(typeof host.result.instanceId, 'string');
     assert.ok(host.result.instanceId.length);

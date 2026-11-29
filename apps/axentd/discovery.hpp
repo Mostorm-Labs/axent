@@ -13,6 +13,7 @@ namespace axent::daemon {
 struct DiscoveryConfig {
     std::chrono::milliseconds scan_interval{2000};
     std::filesystem::path axdp_devices_csv;
+    std::filesystem::path device_groups_file;
 };
 
 // Reads the discovery settings from the daemon's config file. Relative CSV

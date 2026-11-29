@@ -25,6 +25,7 @@
 
 #include "device_info_control.hpp"
 #include "discovery.hpp"
+#include "device_groups_config.hpp"
 #include "usb_discovery_watcher.hpp"
 #ifdef AXENTD_HAS_AXDP_USB
 #include "axent/adapters/axdp_usb.hpp"
@@ -194,7 +195,7 @@ axent::CliParseResult<axent::AxentdCliOptions> parse_options(int argc, char** ar
 std::string usage()
 {
     return axent::axentd_usage() +
-        "  --config <file>          Load daemon discovery settings (TOML)\n"
+        "  --config <file>          Load discovery and device routing settings (TOML)\n"
         "  --control axtp-ws        Serve AXTP on loopback (default port 6061, 0 for automatic)\n"
         "  --on-demand              Exit after all clients and work have been idle\n"
         "  --allow-device-writes    Enable registered local write methods for native WS clients\n"
@@ -311,6 +312,8 @@ int main(int argc, char** argv)
     host_options.enable_mock_adapter = parsed.options.enable_mock_adapter;
     host_options.enable_axtp_adapter = parsed.options.enable_axtp_adapter;
     host_options.axtp = parsed.options.axtp;
+    const bool share_hid = host_options.enable_axtp_adapter && !discovery.axdp_devices_csv.empty();
+    host_options.axtp.selector.shared_open = share_hid;
     logger.checkpoint("host starting",
                       {{"mock_adapter", host_options.enable_mock_adapter},
                        {"axtp_adapter", host_options.enable_axtp_adapter},
@@ -319,7 +322,6 @@ int main(int argc, char** argv)
                        {"hid_usage_page", host_options.axtp.selector.usage_page},
                        {"hid_usage", host_options.axtp.selector.usage},
                        {"hid_report_id", host_options.axtp.selector.report_id}});
-    const bool share_hid = host_options.enable_axtp_adapter && !discovery.axdp_devices_csv.empty();
     {
         DeviceScan scan(share_hid);
         if (!host.start(host_options)) {
@@ -335,9 +337,19 @@ int main(int argc, char** argv)
                 return 2;
             }
 #else
-            std::cerr << "AXDP USB discovery requires a daemon built with HID support\n";
+            std::cerr << "AXDP USB discovery requires the AXDP USB module in this daemon\n";
             return 1;
 #endif
+        }
+    }
+    if (!discovery.device_groups_file.empty()) {
+        try {
+            std::string error;
+            if (!host.configure_device_groups(axent::daemon::load_device_groups(discovery.device_groups_file), error))
+                throw std::runtime_error(error);
+        } catch (const std::exception& error) {
+            std::cerr << "invalid device routing configuration: " << error.what() << '\n';
+            return 1;
         }
     }
     std::map<std::string, std::string> scan_errors;

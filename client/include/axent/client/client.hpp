@@ -14,7 +14,8 @@ enum class Failure { None, InvalidArgument, Connection, Forbidden, Remote, Unkno
 
 struct Result {
     Failure failure = Failure::None;
-    // The successful device result serialized according to the method's schema.
+    // The successful result serialized according to the method schema. For an
+    // ambiguous_route error this holds {"candidates":[...]} with adapter names.
     std::string result_json;
     std::string code;
     std::string delivery;
@@ -49,12 +50,20 @@ public:
     Result connect_local(const LocalOptions& options, const std::string& source_endpoint,
                          std::chrono::milliseconds timeout);
     Result device_info(const std::string& target_endpoint, std::chrono::milliseconds timeout);
+    Result device_info(const std::string& target_endpoint, std::chrono::milliseconds timeout,
+                       const std::optional<std::string>& adapter);
     Result devices(std::chrono::milliseconds timeout);
     Result methods(const std::string& target, std::chrono::milliseconds timeout);
+    Result methods(const std::string& target, std::chrono::milliseconds timeout,
+                   const std::optional<std::string>& adapter);
     Result describe(const std::string& method, std::chrono::milliseconds timeout,
                     const std::string& target = {});
+    Result describe(const std::string& method, std::chrono::milliseconds timeout,
+                    const std::string& target, const std::optional<std::string>& adapter);
     Result call(const std::string& target, const std::string& method, const std::string& params_json,
                 std::chrono::milliseconds timeout);
+    Result call(const std::string& target, const std::string& method, const std::string& params_json,
+                std::chrono::milliseconds timeout, const std::optional<std::string>& adapter);
     void close();
 
 private:

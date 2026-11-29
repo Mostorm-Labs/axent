@@ -102,8 +102,8 @@ int main() {
             !write_method->contract->validate_request({{"volume", false}}),
             "AXDP must publish the same typed write contract it executes");
     require(registration.methods.size() == 3, "only bound SDK functions are advertised");
-    require(axent::make_axdp_usb_registration(path).methods.empty(),
-            "descriptor-only module has no executable calls");
+    require(axent::make_axdp_usb_registration(path).methods.size() == 5,
+            "production module exposes the five SDK bindings");
     auto& adapter = *registration.adapter;
     auto first = adapter.discover();
     require(scans == 1 && submits == 0 && first.size() == 2, "one enumeration, no SDK call, two devices");

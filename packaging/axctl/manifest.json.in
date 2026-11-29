@@ -2,6 +2,7 @@
   "package": "AxentControl",
   "axentVersion": "@Axent_VERSION@",
   "cliSchemaVersion": 1,
+  "deviceRoutingVersion": 1,
   "runtime": {
     "version": "@runtime_version@",
     "commit": @runtime_commit_json@,

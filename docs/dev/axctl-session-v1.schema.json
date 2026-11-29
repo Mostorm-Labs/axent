@@ -15,6 +15,7 @@
       "properties": {
         "id": { "$ref": "#/$defs/nonEmptyString" },
         "target": { "$ref": "#/$defs/nonEmptyString" },
+        "adapter": { "$ref": "#/$defs/nonEmptyString" },
         "method": { "$ref": "#/$defs/nonEmptyString" },
         "params": { "type": "object" },
         "timeoutMs": { "type": "integer", "minimum": 1, "maximum": 60000 }
@@ -45,10 +46,30 @@
             "code": { "$ref": "#/$defs/nonEmptyString" },
             "delivery": { "enum": ["not_sent", "completed", "unknown"] },
             "retryable": { "type": "boolean" },
-            "message": { "type": "string" }
+            "message": { "type": "string" },
+            "candidates": {
+              "type": "array",
+              "minItems": 1,
+              "uniqueItems": true,
+              "items": { "$ref": "#/$defs/nonEmptyString" }
+            }
           },
-          "if": { "properties": { "delivery": { "const": "unknown" } } },
-          "then": { "properties": { "retryable": { "const": false } } }
+          "allOf": [
+            {
+              "if": { "properties": { "delivery": { "const": "unknown" } } },
+              "then": { "properties": { "retryable": { "const": false } } }
+            },
+            {
+              "if": { "properties": { "code": { "const": "ambiguous_route" } } },
+              "then": {
+                "required": ["candidates"],
+                "properties": {
+                  "delivery": { "const": "not_sent" },
+                  "retryable": { "const": false }
+                }
+              }
+            }
+          ]
         }
       }
     }

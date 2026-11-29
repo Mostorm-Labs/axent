@@ -404,19 +404,51 @@ Result Client::devices(Milliseconds timeout)
                                  std::chrono::steady_clock::now() + timeout);
 }
 
+Result Client::device_info(const std::string& target, Milliseconds timeout,
+                           const std::optional<std::string>& adapter)
+{
+    if (!adapter) return device_info(target, timeout);
+    auto result = call(target, "device.getInfo", "{}", timeout, adapter);
+    if (result.ok() && !control::validate_payload("device.getInfo", control::PayloadRole::Response,
+                                                  nlohmann::json::parse(result.result_json))) {
+        return failure(Failure::Remote, "invalid_response", "invalid device.getInfo result", "completed");
+    }
+    return result;
+}
+
 Result Client::methods(const std::string& target, Milliseconds timeout)
 {
+    return methods(target, timeout, std::nullopt);
+}
+
+Result Client::methods(const std::string& target, Milliseconds timeout,
+                       const std::optional<std::string>& adapter)
+{
+    if (adapter && !valid_name(*adapter)) {
+        return failure(Failure::InvalidArgument, "invalid_argument", "invalid adapter name");
+    }
     if (!valid_name(target) || !valid_timeout(timeout)) {
         return failure(Failure::InvalidArgument, "invalid_argument", "expected a target and positive timeout");
     }
     auto session = std::atomic_load(&impl_);
     if (!session) return disconnected();
-    return session->rpc->request(detail::RpcRoute::Methods, {}, {{"target", target}},
+    nlohmann::json params{{"target", target}};
+    if (adapter) params["adapter"] = *adapter;
+    return session->rpc->request(detail::RpcRoute::Methods, {}, std::move(params),
                                  std::chrono::steady_clock::now() + timeout);
 }
 
 Result Client::describe(const std::string& method, Milliseconds timeout, const std::string& target)
 {
+    return describe(method, timeout, target, std::nullopt);
+}
+
+Result Client::describe(const std::string& method, Milliseconds timeout, const std::string& target,
+                        const std::optional<std::string>& adapter)
+{
+    if (adapter && !valid_name(*adapter)) {
+        return failure(Failure::InvalidArgument, "invalid_argument", "invalid adapter name");
+    }
     if (!valid_name(method) || (!target.empty() && !valid_name(target)) || !valid_timeout(timeout)) {
         return failure(Failure::InvalidArgument, "invalid_argument", "expected a method and positive timeout");
     }
@@ -424,6 +456,7 @@ Result Client::describe(const std::string& method, Milliseconds timeout, const s
     if (!session) return disconnected();
     nlohmann::json params{{"method", method}};
     if (!target.empty()) params["target"] = target;
+    if (adapter) params["adapter"] = *adapter;
     return session->rpc->request(detail::RpcRoute::Describe, {}, std::move(params),
                                  std::chrono::steady_clock::now() + timeout);
 }
@@ -431,6 +464,15 @@ Result Client::describe(const std::string& method, Milliseconds timeout, const s
 Result Client::call(const std::string& target, const std::string& method, const std::string& params_json,
                     Milliseconds timeout)
 {
+    return call(target, method, params_json, timeout, std::nullopt);
+}
+
+Result Client::call(const std::string& target, const std::string& method, const std::string& params_json,
+                    Milliseconds timeout, const std::optional<std::string>& adapter)
+{
+    if (adapter && !valid_name(*adapter)) {
+        return failure(Failure::InvalidArgument, "invalid_argument", "invalid adapter name");
+    }
     if (!valid_name(target) || !valid_name(method) || !valid_timeout(timeout) ||
         timeout.count() > local_control::max_call_timeout_ms) {
         return failure(Failure::InvalidArgument, "invalid_argument", "expected a target, method and valid timeout");
@@ -442,8 +484,9 @@ Result Client::call(const std::string& target, const std::string& method, const 
         return failure(Failure::InvalidArgument, "invalid_argument", "device call parameters must be a JSON object");
     }
     if (!session) return disconnected();
-    return session->rpc->request(detail::RpcRoute::Call, target, {{"method", method}, {"params", std::move(params)}},
-                                 deadline);
+    nlohmann::json wrapper{{"method", method}, {"params", std::move(params)}};
+    if (adapter) wrapper["adapter"] = *adapter;
+    return session->rpc->request(detail::RpcRoute::Call, target, std::move(wrapper), deadline);
 }
 
 } // namespace axent::client

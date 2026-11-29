@@ -50,6 +50,15 @@ require the daemon's explicit grant. A method with only the legacy declaration
 is listed with `callable: false`. [Registration contract](../../include/axent/core/adapter_registration.hpp)
 · [Executable example](../../tests/adapter_registration_test.cpp)
 
+For a composite device, publish a `DeviceSnapshot::physical_endpoint_id` only
+when the adapter can vouch for the common physical identity. Deployment
+mappings may instead bind stable `(adapter, device_id)` pairs to a logical
+endpoint. `HostCatalogSnapshot::select_method` applies an optional adapter
+selection and the deployment's per-method preferences. The Broker rechecks
+the binding against the lease before dispatch. A registration can supply
+`release_control_binding` to retire the selected native handle after the
+last matching lease. [Routing and deployment example](../../README.md#route-one-device-through-multiple-adapters)
+
 ### Product Extension
 
 Product Extensions register product-level methods and events with a host or
@@ -95,7 +104,7 @@ Normal JSON-RPC control paths must not be used as high-bandwidth media pipes.
 ### Capability Provider
 
 Capability Providers declare additional capabilities, methods, events, and
-requirements. In the Host catalog, a device binding selects an adapter and the adapter supplies candidate methods. AXTP imports its physical-device domains from the pinned protocol registry. AXDP advertises the SDK functions bound by the deployment. The current USB discovery factory supplies no SDK operations. A device call can report `not_supported` for a listed method. See the [registration and dispatch design](../superpowers/specs/2026-11-29-unified-protocol-control-design.md).
+requirements. In the Host catalog, a device binding selects an adapter and the adapter supplies candidate methods. AXTP imports its physical-device domains from the pinned protocol registry. The AXDP USB module exposes device identity, prompt tone volume and human detection blind mode through the bundled SDK. A device call can report `not_supported` for a listed method. See the [registration and dispatch design](../superpowers/specs/2026-11-29-unified-protocol-control-design.md).
 
 Capability metadata is how hosts perform startup checks,
 permission checks, conflict checks, and diagnostics.

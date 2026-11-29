@@ -78,6 +78,11 @@ struct HidTransportOptions {
     std::uint32_t readErrorBackoffMs = 10;
     std::uint32_t writeTimeoutMs = 5000;
     std::function<void(const HidReportTrace&)> reportTrace;
+    bool sharedOpen = false;
+    // Open only this descriptor, query lengths for
+    // reportId, and deliver unnumbered input reports with an explicit zero.
+    bool requireExactInterface = false;
+    int interfaceNumber = -1;
 };
 
 struct HidReportLengths {
@@ -102,6 +107,8 @@ public:
     }
 };
 
+std::unique_ptr<IHidBackend> makeHidApiBackend();
+
 class HidTransport : public ITransport {
 public:
     explicit HidTransport(HidTransportOptions options = {});
@@ -120,7 +127,6 @@ public:
     HidTransportStats stats() const;
 
 private:
-    std::unique_ptr<IHidBackend> makeDefaultBackend() const;
     std::size_t inputReadBufferSize() const;
     std::size_t outputPayloadSize() const;
     void startReadThread();

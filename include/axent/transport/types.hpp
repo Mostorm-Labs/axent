@@ -76,6 +76,8 @@ struct TransportSelector {
     std::size_t max_reports_per_poll = 32;
     std::string path;
     std::string serial_number;
+    // Request a shared HID handle when multiple protocol adapters use this interface.
+    bool shared_open = false;
 };
 
 struct TransportDescriptor {

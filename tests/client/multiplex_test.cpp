@@ -37,7 +37,7 @@ Json response(const Json& req, Json result) {
 }
 
 void run() {
-    std::atomic<unsigned> opens{0}, writes{0}, silent{0};
+    std::atomic<unsigned> opens{0}, writes{0}, silent{0}, qualified{0};
     std::promise<void> first_seen, all_slots_occupied;
     unsigned held = 0;
     auto first_wait = first_seen.get_future();
@@ -73,6 +73,11 @@ void run() {
             socket.sendText(response(req, {{"devices", Json::array()}}).dump());
         } else if (d.at("method") == "axent.listMethods") {
             check(!req.contains("m") && d.at("params").at("target") == "A", "unaddressed listMethods");
+            if (d.at("params").contains("adapter")) {
+                const auto& filter = d.at("params").at("adapter");
+                check(filter == "external" || filter == "other", "listMethods filters by adapter");
+                ++qualified;
+            } else check(d.at("params").size() == 1, "legacy listMethods shape");
             socket.sendText(response(req, {{"methods", Json::array()},
                                            {"target", "A"},
                                            {"adapter", "external"},
@@ -84,6 +89,10 @@ void run() {
                       (!d.at("params").contains("target") || d.at("params").at("target") == "A") &&
                       d.at("params").at("method") == "read",
                   "scoped or unscoped describe");
+            if (d.at("params").contains("adapter")) {
+                check(d.at("params").at("adapter") == "external", "describe filters by adapter");
+                ++qualified;
+            }
             socket.sendText(response(req, {{"name", "read"},
                                            {"adapter", "external"},
                                            {"version", "1"},
@@ -97,6 +106,8 @@ void run() {
             check(p.at("timeoutMs") > 0 && p.at("params").is_object(),
                   "generic request includes remaining deadline");
             const auto& method = p.at("method");
+            if (method != "qualified" && method != "device.getInfo")
+                check(!p.contains("adapter"), "legacy call must omit adapter");
             if (method == "first") {
                 first = req;
                 first_seen.set_value();
@@ -108,6 +119,20 @@ void run() {
                 timed_out = req;
             } else if (method == "echo") {
                 socket.sendText(response(req, {{"ok", true}, {"result", p.at("params")}}).dump());
+            } else if (method == "qualified") {
+                check(p.at("adapter") == "external" && p.at("params") == Json{{"adapter", "business"}},
+                      "selection must not overwrite the device method's business params");
+                ++qualified;
+                socket.sendText(response(req, {{"ok", true}, {"result", p.at("params")}}).dump());
+            } else if (method == "device.getInfo") {
+                check(p.at("adapter") == "external" && p.at("params").empty(),
+                      "qualified device_info selects its binding through axent.call");
+                socket.sendText(response(req, {{"ok", true}, {"result", {{"wrong", "shape"}}}}).dump());
+            } else if (method == "requires-route") {
+                const Json alternatives = {"axdp", "axtp"};
+                socket.sendText(response(req, {{"ok", false}, {"error", {
+                    {"code", "ambiguous_route"}, {"delivery", "not_sent"}, {"retryable", false},
+                    {"candidates", alternatives}}}}).dump());
             } else if (method == "denied") {
                 socket.sendText(response(timed_out, {{"ok", true}, {"result", Json::object()}}).dump());
                 socket.sendText(
@@ -145,6 +170,21 @@ void run() {
     check(client.devices(2s).ok() && client.methods("A", 2s).ok() && client.describe("read", 2s, "A").ok() &&
               client.describe("read", 2s).ok(),
           "directory and schema share one connection");
+    check(client.methods("A", 2s, "external").ok() && client.describe("read", 2s, "", "external").ok() &&
+              client.call("A", "qualified", R"({"adapter":"business"})", 2s, "external").ok() && qualified == 3,
+          "explicit adapter reaches only the selected calls on the same connection");
+    const auto empty_adapter = client.call("A", "qualified", "{}", 2s, std::string{});
+    check(empty_adapter.failure == axent::client::Failure::InvalidArgument &&
+              empty_adapter.delivery == "not_sent" && qualified == 3, "an explicitly empty adapter is invalid");
+    check(client.methods("A", 2s, "other").code == "invalid_response",
+          "adapter-filtered methods must reject a different adapter in the reply");
+    check(client.device_info("A", 2s, "external").code == "invalid_response",
+          "qualified info must still validate the DeviceInfo schema");
+    const auto ambiguous = client.call("A", "requires-route", "{}", 2s);
+    const auto details = Json::parse(ambiguous.result_json, nullptr, false);
+    check(ambiguous.code == "ambiguous_route" && ambiguous.delivery == "not_sent" && !ambiguous.retryable &&
+              details.is_object() && details.at("candidates") == Json({"axdp", "axtp"}),
+          "ambiguous routes must retain structured adapter candidates");
     auto slow = std::async(std::launch::async, [&] { return client.call("A", "silent", "{}", 200ms); });
     auto a = std::async(std::launch::async, [&] { return client.call("A", "first", "{}", 2s); });
     check(first_wait.wait_for(1s) == std::future_status::ready, "first request must be on the wire");

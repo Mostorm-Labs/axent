@@ -51,11 +51,11 @@ std::chrono::milliseconds scan_interval(std::string_view value)
     return std::chrono::milliseconds(milliseconds);
 }
 
-std::filesystem::path csv_path(std::string_view value)
+std::filesystem::path config_path(std::string_view value)
 {
     if (value.size() < 2 || (value.front() != '\'' && value.front() != '"') ||
         value.back() != value.front()) {
-        throw std::runtime_error("devices_csv requires a quoted path");
+        throw std::runtime_error("setting requires a quoted path");
     }
     const auto quote = value.front();
     value = value.substr(1, value.size() - 2);
@@ -63,12 +63,12 @@ std::filesystem::path csv_path(std::string_view value)
     for (std::size_t i = 0; i < value.size(); ++i) {
         const char ch = value[i];
         if (ch == quote || (static_cast<unsigned char>(ch) < 32 && ch != '\t') || ch == 127)
-            throw std::runtime_error("invalid character in devices_csv");
+            throw std::runtime_error("invalid character in configured path");
         if (quote == '\'' || ch != '\\') {
             path += ch;
             continue;
         }
-        if (++i == value.size()) throw std::runtime_error("incomplete escape in devices_csv");
+        if (++i == value.size()) throw std::runtime_error("incomplete escape in configured path");
         switch (value[i]) {
         case '"': path += '"'; break;
         case '\\': path += '\\'; break;
@@ -86,16 +86,16 @@ std::filesystem::path csv_path(std::string_view value)
             const auto parsed = std::from_chars(hex.data(), end, scalar, 16);
             if (hex.size() != length || parsed.ec != std::errc{} || parsed.ptr != end ||
                 scalar == 0 || scalar > 0x10ffff || (scalar >= 0xd800 && scalar <= 0xdfff)) {
-                throw std::runtime_error("invalid Unicode escape in devices_csv");
+                throw std::runtime_error("invalid Unicode escape in configured path");
             }
             path += std::filesystem::path(std::u32string(1, static_cast<char32_t>(scalar))).u8string();
             i += length;
             break;
         }
-        default: throw std::runtime_error("invalid escape in devices_csv");
+        default: throw std::runtime_error("invalid escape in configured path");
         }
     }
-    if (path.empty()) throw std::runtime_error("devices_csv must not be empty");
+    if (path.empty()) throw std::runtime_error("configured path must not be empty");
     return std::filesystem::u8path(path);
 }
 
@@ -107,7 +107,6 @@ DiscoveryConfig load_discovery_config(const std::filesystem::path& path)
     if (!input) throw std::runtime_error("cannot open discovery config " + path.u8string());
     DiscoveryConfig config;
     bool interval_set = false;
-    bool csv_set = false;
     std::string section;
     std::string line;
     std::size_t number = 0;
@@ -123,7 +122,7 @@ DiscoveryConfig load_discovery_config(const std::filesystem::path& path)
                 continue;
             }
             const auto assignment = text.find('=');
-            if (section != "discovery" && section != "discovery.axdp") continue;
+            if (section != "discovery" && section != "discovery.axdp" && section != "routing") continue;
             if (assignment == text.npos) throw std::runtime_error("expected key = value");
             const auto key = trim(text.substr(0, assignment));
             const auto value = trim(text.substr(assignment + 1));
@@ -131,11 +130,11 @@ DiscoveryConfig load_discovery_config(const std::filesystem::path& path)
                 if (interval_set) throw std::runtime_error("duplicate scan_interval_ms");
                 config.scan_interval = scan_interval(value);
                 interval_set = true;
-            } else if (section == "discovery.axdp" && key == "devices_csv") {
-                if (csv_set) throw std::runtime_error("duplicate devices_csv");
-                config.axdp_devices_csv = (std::filesystem::absolute(path).parent_path() /
-                                           csv_path(value)).lexically_normal();
-                csv_set = true;
+            } else if ((section == "discovery.axdp" && key == "devices_csv") ||
+                       (section == "routing" && key == "devices_file")) {
+                auto& destination = section == "routing" ? config.device_groups_file : config.axdp_devices_csv;
+                if (!destination.empty()) throw std::runtime_error("duplicate " + std::string(key));
+                destination = (std::filesystem::absolute(path).parent_path() / config_path(value)).lexically_normal();
             } else {
                 throw std::runtime_error("unknown discovery setting " + std::string(key));
             }

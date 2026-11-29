@@ -9,6 +9,7 @@
 #include <deque>
 #include <future>
 #include <map>
+#include <set>
 #include <stdexcept>
 #include <thread>
 
@@ -116,6 +117,21 @@ Result unwrap(const Json& body) {
                         kind = Failure::InvalidArgument;
                     auto result = error(kind, code, message, delivery,
                                         delivery != "unknown" && e["retryable"].get<bool>());
+                    if (code == "ambiguous_route") {
+                        const auto candidates = e.find("candidates");
+                        if (delivery != "not_sent" || result.retryable || candidates == e.end() ||
+                            !candidates->is_array() || candidates->empty()) {
+                            return unknown("invalid_response", "invalid ambiguous route outcome");
+                        }
+                        std::set<std::string> names;
+                        for (const auto& name : *candidates) {
+                            if (!name.is_string() || name.get_ref<const std::string&>().empty() ||
+                                !names.insert(name.get_ref<const std::string&>()).second) {
+                                return unknown("invalid_response", "invalid candidate adapter name");
+                            }
+                        }
+                        result.result_json = Json{{"candidates", *candidates}}.dump();
+                    }
                     if (e.contains("protocolCode")) {
                         const auto& raw = e["protocolCode"];
                         if (!raw.is_number_integer() || raw < 0 || raw > UINT16_MAX)
@@ -166,6 +182,9 @@ Result decode(const Work& work, const axtp::RpcPayload& reply, const std::string
                 body["target"] == work.params["target"];
     if (valid && work.route == RpcRoute::Describe)
         valid = body.contains("name") && body["name"] == work.params["method"];
+    if (valid && (work.route == RpcRoute::Methods || work.route == RpcRoute::Describe) &&
+        work.params.contains("adapter"))
+        valid = body.contains("adapter") && body["adapter"] == work.params.at("adapter");
     if (!valid)
         return error(Failure::Remote, "invalid_response", "response does not match the method result",
                      "completed");

@@ -11,6 +11,7 @@
 
 #include "axent/adapters/axtp_adapter.hpp"
 #include "axent/core/adapter_registration.hpp"
+#include "axent/core/device_group.hpp"
 #include "axent/core/types.hpp"
 #include "axent/firmware/firmware_update_service.hpp"
 #include "axent/input/input_route.hpp"
@@ -54,6 +55,11 @@ struct SessionLease {
 struct HostCatalogSnapshot {
     std::vector<DeviceSnapshot> devices;
     std::vector<RegisteredAdapter> adapters;
+    std::vector<DeviceGroup> groups{};
+    std::vector<LogicalDevice> logical_devices() const;
+    std::optional<LogicalDevice> locate_device(const std::string& target) const;
+    MethodSelection select_method(const std::string& target, const std::string& method,
+                                  const std::string& adapter = {}) const;
 };
 
 struct EndpointControlRequest {
@@ -98,7 +104,9 @@ public:
     // stop/restart. A failed first scan is recorded and may be retried by refresh.
     bool register_adapter(AdapterRegistration registration, std::string& error);
     std::vector<RegisteredAdapter> registered_adapters() const;
-    // Device bindings and their method contracts from one discovery snapshot.
+    // Replace deployment-provided identity and method preferences while devices are idle.
+    bool configure_device_groups(std::vector<DeviceGroup> groups, std::string& error);
+    // Device bindings, method contracts and identity policy in one snapshot.
     HostCatalogSnapshot catalog_snapshot() const;
     std::vector<AdapterMethod> candidate_methods(const std::string& endpoint_id) const;
     std::map<std::string, std::string> discovery_errors() const;
@@ -151,6 +159,9 @@ public:
     // Pin an addressed operation to the physical binding held by this lease.
     ControlOperationPtr call_endpoint(EndpointControlRequest request, ControlCallOptions options,
                                       const std::string& expected_session_id);
+
+    ControlOperationPtr call_endpoint(EndpointControlRequest request, ControlCallOptions options,
+                                      const std::string& expected_session_id, const std::string& adapter_hint);
 
     input::StreamOpenResult open_input_stream(
         const std::string& session_id,

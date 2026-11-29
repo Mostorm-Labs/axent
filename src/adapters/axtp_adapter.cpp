@@ -1227,6 +1227,7 @@ axent::transport::HidTransportOptions detail::hid_options_from_selector(const Tr
     options.usagePage = selector.usage_page;
     options.usage = selector.usage;
     options.devicePath = selector.path;
+    options.sharedOpen = selector.shared_open;
     options.serialNumber = selector.serial_number;
     options.reportId = selector.report_id;
     options.inputReportSize = selector.input_report_size;
@@ -1275,6 +1276,10 @@ DeviceSnapshot AxtpAdapter::snapshot_from_descriptor(
     snapshot.endpoint_delivery_mode = endpoint_delivery_mode;
     if (descriptor.kind == TransportKind::Hid &&
         !descriptor.serial_number.empty()) {
+#if AXENT_HAS_AXTP_HID_TRANSPORT
+        snapshot.physical_endpoint_id = transport::HidDiscoveryRound::physical_endpoint(
+            descriptor.vendor_id, descriptor.product_id, descriptor.serial_number, descriptor.path);
+#endif
         snapshot.endpoint_id = axtp_endpoint_id_from_key(
             "device:axtp:hid:" + hex4(descriptor.vendor_id) + ":" +
             hex4(descriptor.product_id) + ":" + descriptor.serial_number);

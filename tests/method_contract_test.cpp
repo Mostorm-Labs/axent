@@ -5,6 +5,7 @@
 #include "axent/adapters/axtp_adapter.hpp"
 #include "axent/host/axent_host.hpp"
 #include "method_contract.hpp"
+#include "controlled_call.hpp"
 
 using namespace axent;
 using namespace axent::daemon;
@@ -25,6 +26,9 @@ const AdapterMethod& standard(const std::string& name)
 
 void run()
 {
+    const auto fenced = call_report({ControlStatus::Busy, {{"delivery", "not_sent"}, {"retryable", false}}}, true);
+    require(!fenced.body.at("error").at("retryable").get<bool>(),
+            "an unconfirmed native opcode fence must not invite another write");
     RegisteredAdapter adapter;
     adapter.metadata.name = "axtp";
     adapter.metadata.available = true;

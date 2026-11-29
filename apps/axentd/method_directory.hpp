@@ -5,12 +5,7 @@
 
 namespace axent::daemon {
 
-struct DeviceTarget {
-    ControlStatus status;
-    const DeviceSnapshot* device;
-};
-
-DeviceTarget resolve_target(const std::vector<DeviceSnapshot>& devices, const std::string& endpoint);
+const RegisteredAdapter* find_adapter(const std::vector<RegisteredAdapter>& adapters, const std::string& name);
 control::ControlResult query_directory(const AxentHost& host, const control::ControlRequest& request,
                                        bool allow_writes);
 

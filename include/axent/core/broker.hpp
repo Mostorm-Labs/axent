@@ -49,7 +49,22 @@ private:
                                 bool restrict_methods, bool available);
     Binding binding(const std::string& name) const;
     ControlOperationPtr dispatch_async(const ControlCommand& command, ControlCallOptions options,
-                                       const std::optional<RouteTarget>& expected_target);
+                                       const std::optional<RouteTarget>& expected_target, const std::string& adapter_hint = {});
+    struct CommandRoute {
+        std::optional<RouteTarget> target;
+        ControlStatus failure_status = ControlStatus::NotFound;
+        const char* failure_message = "route not found";
+        std::string group{};
+        std::vector<std::string> ambiguous_adapters{};
+    };
+    CommandRoute resolve_command_route(const ControlCommand&, const std::string& adapter_hint = {},
+                                       const std::optional<RouteTarget>& pinned_legacy = {}) const;
+    bool admit_group_write(const std::string& group, const Binding&, const std::string& method,
+                           std::shared_ptr<void>& guard) const;
+    // Installed only by an owning Host; keeps direct Broker calls inside
+    // the same physical maintenance reservation as leased submissions.
+    std::function<std::optional<ControlResult>(const RouteTarget&, const std::string&, std::shared_ptr<void>&)>
+        reserve_activity_;
     mutable std::mutex adapters_mutex_;
     std::map<std::string, Binding> adapters_;
 };

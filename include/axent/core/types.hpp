@@ -74,6 +74,12 @@ struct DeviceSnapshot {
     // aggregate initializers remain source-compatible.
     std::string endpoint_id;
     EndpointDeliveryMode endpoint_delivery_mode = EndpointDeliveryMode::LocalProjection;
+    // Shared logical Endpoint vouched for by this provider using verified
+    // cross-protocol physical identity. Omit when the provider lacks proof.
+    std::string physical_endpoint_id{};
+    // Assigned by DeviceManager. A confirmed offline transition or identity
+    // change retires leases and outstanding work pinned to the old binding.
+    std::uint64_t binding_generation = 0;
 };
 
 struct CapabilityMethod {

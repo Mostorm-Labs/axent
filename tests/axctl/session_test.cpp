@@ -37,11 +37,12 @@ void replies_follow_completion()
     std::ostream output(&sink);
     std::ostringstream errors;
     std::istringstream input(
-        R"({"id":"first","target":"slow","method":"read","params":{}})" "\n"
+        R"({"id":"first","target":"slow","method":"read","params":{},"adapter":"axdp"})" "\n"
         R"({"id":"second","target":"quick","method":"read","params":{}})" "\n"
         R"({"id":"third","target":"w","method":"write","params":{},"timeoutMs":60})" "\n");
     const auto call = [&](const std::string& target, const std::string& method,
-                          const std::string&, std::chrono::milliseconds timeout) {
+                          const std::string&, std::chrono::milliseconds timeout,
+                          const std::optional<std::string>& adapter) {
         axent::client::Result result;
         if (method == "write") {
             require(timeout <= 60ms && timeout > 0ms, "expected the per-row deadline");
@@ -53,9 +54,10 @@ void replies_follow_completion()
             return result;
         }
         if (target == "slow") {
+            require(adapter && *adapter == "axdp", "expected explicit per-row adapter");
             std::unique_lock<std::mutex> lock(sink.mutex);
             require(sink.changed.wait_for(lock, 2s, [&] { return sink.flushed; }), "replies blocked");
-        }
+        } else require(!adapter, "unqualified rows should have no adapter");
         result.result_json = json{{"target", target}}.dump();
         return result;
     };
@@ -85,7 +87,7 @@ void bounded_calls()
     std::condition_variable changed;
     unsigned active = 0, peak = 0, calls = 0;
     bool opened = false;
-    const auto call = [&](const auto&, const auto&, const auto&, auto) {
+    const auto call = [&](const auto&, const auto&, const auto&, auto, const auto&) {
         std::unique_lock<std::mutex> lock(mutex);
         ++calls;
         peak = std::max(peak, ++active);
@@ -107,10 +109,29 @@ void bounded_calls()
         require(json::parse(line).at("ok"), "parallel call must succeed");
     }
 }
+
+void ambiguous_route()
+{
+    std::istringstream input(R"({"id":"choose","target":"device","method":"read","params":{}})");
+    std::ostringstream output, errors;
+    const auto call = [](const auto&, const auto&, const auto&, auto, const auto&) {
+        axent::client::Result outcome;
+        outcome.failure = axent::client::Failure::Remote;
+        outcome.code = "ambiguous_route";
+        outcome.delivery = "not_sent";
+        outcome.result_json = R"({"candidates":["axdp","axtp"]})";
+        return outcome;
+    };
+    require(axent::cli::run_session(call, 1s, input, output, errors) == 0,
+            "a correlated route ambiguity should not end the session");
+    const auto row = json::parse(output.str());
+    require(!row.at("ok").get<bool>() && row.at("error").at("candidates") == json({"axdp", "axtp"}),
+            "agent must receive candidate adapter names for an ambiguous route");
+}
 } // namespace
 
 int main()
 {
-    try { replies_follow_completion(); bounded_calls(); }
+    try { replies_follow_completion(); bounded_calls(); ambiguous_route(); }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
 }

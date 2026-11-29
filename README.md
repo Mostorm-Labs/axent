@@ -6,8 +6,9 @@ Touch/Mouse samples and private AXTP framing adapters for product hosts.
 Axent is a device-control runtime core with a stable extension and host model.
 It exposes AXTP-oriented control surfaces, manages device sessions, and routes
 device commands through adapters. The current host supports mock devices and a
-real AXTP HID path. The daemon can discover AXDP USB devices using a deployment
-catalog. Real AXDP SDK control and TEA integration are planned.
+real AXTP HID path. The daemon discovers AXDP USB devices from a deployment
+catalog and uses the bundled Alpha/Beta SDK for device identity, prompt tone
+volume and human detection blind mode. TEA integration is planned.
 
 Architecture guardrails:
 
@@ -77,12 +78,49 @@ environment. An explicit `--config` takes precedence. Restart the daemon to
 apply a new interval or catalog path. Replacing the CSV contents at that path
 takes effect on the next successful scan.
 
+The optional daemon module is built when HID and the bundled AXDP sources
+are available. `AXENT_BUILD_AXDP_USB=OFF` disables it for an embedding build.
 Supply a supported-device CSV with decimal `vendorId` and `productId` columns.
 Additional columns and duplicate ID pairs are accepted. The pair `-1,-1` is a
 placeholder. A matching HID descriptor identifies an AXDP candidate. Device
 calls require a registered SDK binding. Scanning does not acquire a device
 control session or extend an on-demand daemon's idle grace. A failed scan keeps
 the last successful inventory and logs the affected adapter and its recovery.
+
+### Route one device through multiple adapters
+
+`axctl devices --json` reports one logical Endpoint with a `bindings` array.
+A complete USB discovery round can identify a shared HID interface when its
+VID, PID and nonempty serial resolve to one exact USB path. A deployment can
+map additional interfaces of a known device in a routing file. Add this to the
+daemon TOML and supply the JSON alongside it:
+
+```toml
+[routing]
+devices_file = "device-bindings.json"
+```
+
+```json
+{"devices":[{"endpointId":"endpoint/room-a","bindings":[
+  {"adapter":"axtp","deviceId":"<observed AXTP deviceId>"},
+  {"adapter":"axdp","deviceId":"<observed AXDP deviceId>"}
+],"preferredAdapters":{"device.getInfo":"axtp"}}]}
+```
+
+Copy each `deviceId` from its binding. Then run:
+
+```sh
+axctl info endpoint/room-a --json
+axctl call endpoint/room-a axdp.getPromptToneVolume --json
+axctl describe device.getInfo --target endpoint/room-a --adapter axdp --json
+```
+
+When candidates overlap, specify a method preference in the deployment or pass
+`--adapter`. An ambiguous device call returns `ambiguous_route` with the candidate
+adapter names before any device operation. Separate calls can reuse the same
+Host and individual adapter handles. On a tested simulated carrier both the AXTP
+and AXDP SDKs ran their device protocols. Physical hardware qualification remains
+a separate step. [Deployment and client guide](docs/dev/AXCTL_AGENT_GUIDE.md)
 
 ### Discover methods and use a long-lived session
 

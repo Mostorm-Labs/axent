@@ -117,6 +117,34 @@ void run(const std::filesystem::path& catalog)
     host.stop();
 }
 
+void cross_protocol_identity(const std::filesystem::path& catalog)
+{
+    axent::AxentHost host;
+    axent::AxentHostOptions options;
+    options.enable_mock_adapter = false;
+    options.enable_axtp_adapter = true;
+    options.axtp.selector.vendor_id = 8137;
+    options.axtp.selector.product_id = 33387;
+    HidDiscoveryRound shared([] { return enumerate(Bus::Both); });
+    require(host.start(options), "start dual-protocol discovery");
+    std::string error;
+    require(host.register_adapter(axent::make_axdp_usb_registration(catalog), error), "install AXDP");
+    const auto logical = host.catalog_snapshot().logical_devices();
+    require(logical.size() == 2, "one logical device per unique USB instance, not per protocol");
+    for (const auto& item : logical) {
+        require(item.bindings.size() == 2 && !item.conflict, "same interface requires two distinct protocol bindings");
+        require(item.bindings[0].identity.serial_number == item.bindings[1].identity.serial_number,
+                "mixed devices despite distinct serials");
+    }
+    auto a = device("DUP");
+    auto b = a;
+    b.path = "other-port/DUP";
+    HidDiscoveryRound duplicate([&] { return std::vector<HidDeviceInfo>{a, b}; });
+    (void)axent::transport::scanHidDevices();
+    require(HidDiscoveryRound::physical_endpoint(a.vendorId, a.productId, a.serialNumber, a.path).empty(),
+            "duplicated serial on distinct interfaces cannot prove shared identity");
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -124,6 +152,7 @@ int main(int argc, char** argv)
     if (argc != 2) return 2;
     try {
         run(argv[1]);
+        cross_protocol_identity(argv[1]);
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

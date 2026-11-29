@@ -28,9 +28,16 @@ def test_cli(cli, url, work):
     methods = invoke("methods", target)["methods"]
     assert any(method["name"] == "device.getInfo" for method in methods)
     assert invoke("describe", "device.getInfo", "--target", target)["name"] == "device.getInfo"
+    assert invoke("methods", target, "--adapter", "mock")["adapter"] == "mock"
+    assert invoke("describe", "device.getInfo", "--adapter", "mock")["adapter"] == "mock"
+    assert invoke("info", target, "--adapter", "mock") == invoke("info", target)
     params = work / "params.json"
     params.write_text("{}", encoding="utf-8")
     assert invoke("call", target, "device.getInfo", "--params-file", str(params)) == invoke("info", target)
+    assert invoke("call", target, "device.getInfo", "--adapter", "mock") == invoke("info", target)
+    for command in (["devices", "--adapter", "mock"], ["info", target, "--adapter", ""],
+                    ["session", "--jsonl", "--adapter", "mock"]):
+        run_cli(cli, "--connect", url, *command, expected_exit=2)
     params.write_text("[]", encoding="utf-8")
     failed = run_cli(cli, "--connect", url, "call", target, "device.getInfo",
                      "--params-file", str(params), expected_exit=2)
@@ -51,7 +58,8 @@ def test_cli(cli, url, work):
             reader.join()
             assert first["id"] == "first" and first["result"]["product"]["model"] == "MockCam"
             lines = [row(str(i), timeoutMs=5000) for i in range(100)]
-            lines.extend([row("bad", timeoutMs=0), row("wrong", extra=True)])
+            lines.extend([row("picked", adapter="mock"), row("bad", timeoutMs=0),
+                          row("wrong", extra=True), row("empty", adapter=""), row("typed", adapter=1)])
             stdout, stderr = process.communicate("".join(lines), timeout=15)
         finally:
             if process.poll() is None:
@@ -59,10 +67,11 @@ def test_cli(cli, url, work):
                 process.wait()
         assert process.returncode == 0, stderr
         output = [json.loads(line) for line in stdout.splitlines()]
-        assert len(output) == 102
+        assert len(output) == 105
         replies = {r["id"]: r for r in output}
         assert all(replies[str(i)]["ok"] for i in range(100))
-        for name in ("bad", "wrong"):
+        assert replies["picked"]["result"] == first["result"]
+        for name in ("bad", "wrong", "empty", "typed"):
             assert replies[name]["error"]["code"] == "invalid_argument"
             assert replies[name]["error"]["delivery"] == "not_sent"
 

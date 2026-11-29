@@ -42,6 +42,9 @@ struct AdapterRegistration {
     std::string version;
     std::vector<AdapterMethod> methods;
     std::string binding_source = "adapter_report";
+    // Final Host lease for this provider-local device was released or the Host
+    // was stopped. The callback can close a cached native control handle.
+    std::function<void(const std::string&)> release_control_binding{};
 };
 
 struct RegisteredAdapter {

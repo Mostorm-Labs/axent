@@ -46,8 +46,13 @@ client::Result invalid_argument(std::string message)
 
 Json error_json(const client::Result& failure)
 {
-    return {{"code", failure.code}, {"delivery", failure.delivery}, {"message", failure.message},
-            {"retryable", failure.retryable}};
+    Json error{{"code", failure.code}, {"delivery", failure.delivery}, {"message", failure.message},
+               {"retryable", failure.retryable}};
+    if (failure.code == "ambiguous_route") {
+        auto details = Json::parse(failure.result_json, nullptr, false);
+        if (details.contains("candidates")) error["candidates"] = std::move(details["candidates"]);
+    }
+    return error;
 }
 
 namespace {
@@ -62,6 +67,7 @@ struct Request {
     std::string method;
     std::string params;
     Clock::time_point deadline;
+    std::optional<std::string> adapter;
 };
 
 bool nonempty_string(const Json& row, const char* key)
@@ -83,10 +89,18 @@ Request request_from(const Json& row, const std::string& id, Milliseconds timeou
         }
         timeout = Milliseconds(duration->get<int>());
     }
-    if (row.size() != (duration == row.end() ? 4U : 5U)) {
+    std::optional<std::string> adapter;
+    if (row.contains("adapter")) {
+        if (!nonempty_string(row, "adapter")) throw std::invalid_argument("expected a nonempty adapter name");
+        adapter = row.at("adapter").get<std::string>();
+    }
+    const auto expected = 4U + static_cast<unsigned>(duration != row.end()) +
+                          static_cast<unsigned>(adapter.has_value());
+    if (row.size() != expected) {
         throw std::invalid_argument("unexpected request field");
     }
-    return {id, row.at("target"), row.at("method"), row.at("params").dump(), received + timeout};
+    return {id, row.at("target"), row.at("method"), row.at("params").dump(), received + timeout,
+            std::move(adapter)};
 }
 
 class SessionWorkers {
@@ -155,7 +169,7 @@ private:
                 const auto remaining = std::chrono::ceil<Milliseconds>(request.deadline - Clock::now());
                 client::Result result;
                 if (remaining.count() > 0) {
-                    result = call_(request.target, request.method, request.params, remaining);
+                    result = call_(request.target, request.method, request.params, remaining, request.adapter);
                 } else {
                     result.failure = client::Failure::Remote;
                     result.code = "timeout";

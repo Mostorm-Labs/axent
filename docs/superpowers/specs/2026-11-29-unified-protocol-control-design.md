@@ -152,7 +152,7 @@ axentd 装配已启用的适配器，取得版本化的方法描述与调用入�
 
 “设备不支持”使用已有 AXTP 响应码 `0x0003`，CLI 机器码为 `not_supported`。它描述本次对外结果。AXDP 写入已下发但没有确认时，客户端应保留“是否已生效未知”，禁止自动重发或换协议再写。一次无回包不能作为永久删除方法的依据。示例：读取提示音量时，适配器调用 `getPromptToneVolume()`，收到 `onGetPromptToneVolume(0)` 即成功返回零；SDK 报错或回调超时均返回 `not_supported`。[AXDP SDK 接口](../../../third_party/axdp/include/axdp_api.h)
 
-**D0 实现入口。** 独立模块以 `AdapterRegistration` 提供适配器实例、版本和方法描述。运行中的 `AxentHost::register_adapter()` 接受注册并触发首扫。宿主可用 `registered_adapters()` 检查已安装模块和 `binding_source`（例如 `usb_vid_pid_catalog`），用 `candidate_methods(endpoint)` 读取当前绑定的候选，设备真实响应决定调用结果。AXTP 描述中的参数和结果 schema 名引用固定版本的 registry。AXDP 生产工厂当前提供 USB 发现；带 SDK 操作的测试后端用于验证返回语义，真实 SDK 操作留在 E。阶段 D 已通过 AXTP 将设备与方法查询发布给客户端。线上方法、权限和调用报告示例见[上位机调用手册](../../dev/AXCTL_AGENT_GUIDE.md)。[公共注册契约](../../../include/axent/core/adapter_registration.hpp) · [Host 接口](../../../include/axent/host/axent_host.hpp) · [AXDP 模块](../../../adapters/axdp)
+**D0 实现入口。** 独立模块以 `AdapterRegistration` 提供适配器实例、版本和方法描述。运行中的 `AxentHost::register_adapter()` 接受注册并触发首扫。宿主可用 `registered_adapters()` 检查已安装模块和 `binding_source`（例如 `usb_vid_pid_catalog`），用 `candidate_methods(endpoint)` 读取当前绑定的候选，设备真实响应决定调用结果。AXTP 描述中的参数和结果 schema 名引用固定版本的 registry。AXDP 生产工厂提供 USB 发现及实际 Alpha/Beta SDK 调用。阶段 E 的模拟 HID 验收覆盖 SDK 发包、回调和设备级归组。阶段 D 已通过 AXTP 将设备与方法查询发布给客户端。线上方法、权限和调用报告示例见[上位机调用手册](../../dev/AXCTL_AGENT_GUIDE.md)。[公共注册契约](../../../include/axent/core/adapter_registration.hpp) · [Host 接口](../../../include/axent/host/axent_host.hpp) · [AXDP 模块](../../../adapters/axdp)
 
 ## 面向 Codex 的交付
 
