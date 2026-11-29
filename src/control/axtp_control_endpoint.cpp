@@ -504,7 +504,7 @@ struct AxtpControlEndpoint::Impl {
             });
     }
 
-    control::ControlStatus start(AxtpControlEndpointOptions options)
+    control::ControlStatus start(AxtpControlEndpointOptions options, bool reject_browser_origin)
     {
         std::unique_lock<std::mutex> lock(lifecycle_mutex);
         if (lifecycle_state != LifecycleState::Stopped) {
@@ -531,6 +531,13 @@ struct AxtpControlEndpoint::Impl {
 
         try {
             auto next_broker = std::make_unique<axtp::BasicBroker<>>();
+            // Runtime records transport.currentReplyTarget() on ingress; its
+            // validator receives that exact payload on the serial endpoint
+            // worker, just before the corresponding business handler runs.
+            next_broker->registerRequestValidator([this](const axtp::RpcPayload& request) {
+                request_peer = request.meta.replyTarget;
+                return axtp::ErrorCode::Success;
+            });
             for (const auto& registration : registrations) {
                 const auto& resolved = registration.route;
                 next_broker->registry().addMethod(resolved.protocol_id, resolved.name);
@@ -600,7 +607,7 @@ struct AxtpControlEndpoint::Impl {
             }
 
             auto next_transport = std::make_unique<transport::WebSocketTransport>(
-                options.port, options.bind_address.c_str());
+                options.port, options.bind_address.c_str(), reject_browser_origin);
             auto next_endpoint =
                 std::make_unique<axtp::AxtpEndpoint<axtp::BasicBroker<>>>(*next_broker);
             next_endpoint->attachTransport(*next_transport);
@@ -891,6 +898,7 @@ struct AxtpControlEndpoint::Impl {
     std::unique_ptr<axtp::WebSocketJsonRpcAdapter> adapter;
     std::atomic<bool> running{false};
     std::atomic<std::uint16_t> local_port{0};
+    std::uint64_t request_peer = 0;
     std::thread worker;
 };
 
@@ -917,9 +925,24 @@ control::RegistrationToken AxtpControlEndpoint::register_endpoint_handler(
     return impl_->register_endpoint_handler(std::move(route), std::move(handler));
 }
 
+control::RegistrationToken AxtpControlEndpoint::register_peer_endpoint_handler(
+    control::ControlRoute route, PeerControlHandler handler)
+{
+    if (!handler) throw std::invalid_argument("peer control handler must not be empty");
+    return impl_->register_endpoint_handler(std::move(route),
+        [this, handler = std::move(handler)](const control::ControlRequest& request) {
+            return handler(std::exchange(impl_->request_peer, 0), request);
+        });
+}
+
 control::ControlStatus AxtpControlEndpoint::start(AxtpControlEndpointOptions options)
 {
-    return impl_->start(std::move(options));
+    return impl_->start(std::move(options), false);
+}
+
+control::ControlStatus AxtpControlEndpoint::start_native_clients_only(AxtpControlEndpointOptions options)
+{
+    return impl_->start(std::move(options), true);
 }
 
 control::ControlStatus AxtpControlEndpoint::stop()

@@ -1322,6 +1322,39 @@ detail::AxtpDiscoveryProjection detail::project_hid_devices(
     return projection;
 }
 
+namespace {
+// The wire registry supplies the schemas. These reviewed permissions belong to
+// the device adapter. New registry methods stay discoverable until classified.
+std::shared_ptr<const AdapterMethodContract> external_device_contract(std::string_view name)
+{
+    static const std::set<std::string_view> reads{
+        "device.getInfo", "device.getEnrollmentState", "firmware.getUpdateCapabilities", "firmware.getUpdateState",
+        "stream.getCapabilities", "stream.getState", "stream.getStats",
+        "video.getStreamState", "video.getStreamCapabilities", "video.getStreamSourceState",
+        "audio.getAlgorithmConfig", "audio.getAlgorithmCapabilities", "audio.getStreamCapabilities",
+        "audio.getStreamState", "audio.getStreamSourceState", "network.getIpConfig", "network.getWifiConfig",
+        "network.getWifiState", "network.getApConfig", "network.getApState", "network.getInterfaces",
+        "network.getInterfaceInfo", "network.getWifiCapabilities", "network.getApCapabilities", "network.getApClients",
+        "sport.getEventDetectionCapabilities", "sport.getEventDetectionConfig", "sport.getGoalShotWatermarkConfig",
+        "sport.getEventClipConfig"};
+    static const std::set<std::string_view> writes{
+        "device.getPairingCode", "device.setEnrollmentState", "audio.setAlgorithmConfig", "audio.resetAlgorithmConfig",
+        "network.setIpConfig", "network.setWifiConfig", "network.scanWifi", "network.connectWifi",
+        "network.disconnectWifi", "network.setApConfig", "network.startAp", "network.stopAp",
+        "sport.setEventDetectionConfig", "sport.setGoalShotWatermarkConfig", "sport.setEventClipConfig"};
+    auto contract = std::make_shared<AdapterMethodContract>();
+    if (reads.count(name)) {
+        contract->effect = MethodEffect::Read;
+        contract->idempotent = true;
+    } else if (writes.count(name)) {
+        contract->effect = MethodEffect::Write;
+    } else if (name == "firmware.beginUpdate" || name == "firmware.finishUpdate") {
+        contract->effect = MethodEffect::Maintenance;
+    }
+    return contract;
+}
+} // namespace
+
 const std::vector<AdapterMethod>& axtp_device_methods()
 {
     static const auto catalog = [] {
@@ -1333,7 +1366,7 @@ const std::vector<AdapterMethod>& axtp_device_methods()
         for (const auto& method : axtp::kMethodRegistry) {
             if (device_domains.count(method.domain)) {
                 methods.push_back({method.name, method.id, method.request_schema,
-                                   method.response_schema, "rpc_response"});
+                                   method.response_schema, "rpc_response", external_device_contract(method.name)});
             }
         }
         return methods;

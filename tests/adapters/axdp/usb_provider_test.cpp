@@ -94,6 +94,13 @@ int main() {
                                           {{Method::GetPromptVolume, submit},
                                            {Method::SetPromptVolume, submit},
                                            {Method::GetHumanDetectionBlind, submit}});
+    const auto write_method = std::find_if(registration.methods.begin(), registration.methods.end(),
+                                    [](const auto& item) { return item.name == "axdp.setPromptToneVolume"; });
+    require(write_method != registration.methods.end() && write_method->contract &&
+            write_method->contract->effect == axent::MethodEffect::Write &&
+            write_method->contract->validate_request({{"volume", 0}}) &&
+            !write_method->contract->validate_request({{"volume", false}}),
+            "AXDP must publish the same typed write contract it executes");
     require(registration.methods.size() == 3, "only bound SDK functions are advertised");
     require(axent::make_axdp_usb_registration(path).methods.empty(),
             "descriptor-only module has no executable calls");

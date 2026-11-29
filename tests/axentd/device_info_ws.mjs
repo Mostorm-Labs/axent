@@ -2,12 +2,32 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
+import http from 'node:http';
+import {randomBytes} from 'node:crypto';
 import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
 
+async function rejectOrigin(port, origin) {
+    const upgrade = http.request({host:'127.0.0.1', port, headers:{
+        'Upgrade':'websocket', 'Connection':'Upgrade', 'Sec-WebSocket-Version':'13',
+        'Sec-WebSocket-Key':randomBytes(16).toString('base64'), 'Origin':origin
+    }});
+    const accepted = once(upgrade, 'upgrade', {signal: AbortSignal.timeout(2000)});
+    upgrade.end();
+    const [, peer, head] = await accepted;
+    try {
+        let frame = head;
+        while (frame.length < 4) frame = Buffer.concat([frame, (await once(peer, 'data', {signal: AbortSignal.timeout(2000)}))[0]]);
+        assert.equal(frame[0] & 15, 8, 'Origin peer must not receive an AXTP Hello');
+        assert.equal(frame.readUInt16BE(2), 1008);
+    } finally {
+        peer.destroy();
+    }
+}
+
 const daemon = process.argv[2];
 for (const args of [
-    ['--on-demand'], ['--system-service'],
+    ['--on-demand'], ['--system-service'], ['--allow-device-writes'],
     ['--control', 'axtp-ws', '--on-demand', '--system-service'],
     ['--control', 'axtp-ws', '--system-service', '--foreground'],
     ['--control', 'axtp-ws', '--idle-timeout-ms', '-1'],
@@ -56,6 +76,10 @@ try {
         }
     }
     assert.ok(address, 'missing loopback AXTP listener: ' + stderr.join(''));
+    const port = Number(address.split(':')[1]);
+    await rejectOrigin(port, 'http://' + address);
+    await rejectOrigin(port, 'null');
+    await rejectOrigin(port, 'ws://not-local.invalid:' + port);
     socket = new WebSocket('ws://' + address);
     const received = [];
     socket.addEventListener('message', event => received.push(JSON.parse(event.data)));
@@ -111,6 +135,38 @@ try {
     assert.ok(host.result.instanceId.length);
     assert.deepEqual((await call(8, 'axent.getHostInfo', {})).result, host.result);
     assert.equal((await call(9, 'axent.getHostInfo', {x: 1})).status.code, 0x000a);
+    const listed = await call(10, 'axent.listDevices', {});
+    assert.equal(listed.status.code, 0, 'device inventory method must be registered');
+    const device = listed.result.devices.find(item => item.endpointId === route.dst);
+    assert.equal(device.adapter, 'mock');
+    assert.equal(device.online, true);
+    assert.equal(device.bindingSource, 'mock_fixture');
+    const methods = await call(11, 'axent.listMethods', {target: route.dst});
+    const detail = methods.result.methods.find(item => item.name === 'device.getInfo');
+    assert.equal(detail.callable, true);
+    assert.equal(detail.protocolId, 0x0101);
+    const described = await call(12, 'axent.describeMethod', {method: 'device.getInfo', target: route.dst});
+    assert.equal(described.result.name, detail.name);
+    assert.equal(described.result.requestSchemaName, detail.requestSchemaName);
+    assert.equal(described.result.requestSchema.name, detail.requestSchemaName);
+    const wrapper = {method:'device.getInfo', params:{}, timeoutMs:1000};
+    const routed = await call(13, 'axent.call', wrapper, route);
+    assert.equal(routed.result.ok, true);
+    assert.deepEqual(routed.result.result, info.result);
+    const bad = await call(14, 'axent.call', {...wrapper, params:{includeCapabilitySummary:'invalid'}}, route);
+    assert.equal(bad.result.error.code, 'invalid_argument');
+    assert.equal(bad.result.error.delivery, 'not_sent');
+    const unsupported = await call(15, 'axent.call', {...wrapper, method:'not.registered'}, route);
+    assert.equal(unsupported.result.error.code, 'not_supported');
+    const restricted = await call(16, 'axent.call', {...wrapper, method:'firmware.update'}, route);
+    assert.equal(restricted.result.error.code, 'forbidden');
+    assert.equal(restricted.result.error.delivery, 'not_sent');
+    const malformed = await call(17, 'axent.call', {...wrapper, timeoutMs:0}, route);
+    assert.equal(malformed.status.code, 0x000a);
+    assert.equal((await call(170, 'axent.call', {...wrapper, timeoutMs:60001}, route)).status.code, 0x000a);
+    assert.equal((await call(171, 'axent.call', {...wrapper, timeoutMs:60000}, route)).result.ok, true);
+    assert.equal((await call(18, 'axent.listDevices', {}, route)).status.code, 0x000a);
+    assert.equal((await call(19, 'axent.describeMethod', {method:'missing'})).status.code, 0x0003);
     await delay(100);
     assert.deepEqual(received, [], 'duplicate response');
 
@@ -121,4 +177,26 @@ try {
     child.kill();
     await closed;
     clearTimeout(timeout);
+}
+
+// Browsers identify their Origin in the WS upgrade. A write-enabled endpoint
+// closes such peers before Hello while still accepting native clients.
+const writer = spawn(daemon, ['--control', 'axtp-ws', '--allow-device-writes', '--port', '0']);
+const writerClosed = once(writer, 'close');
+const writerWatchdog = setTimeout(() => writer.kill('SIGKILL'), 5000);
+try {
+    let port;
+    for await (const line of createInterface({input: writer.stdout})) {
+        const match = line.match(/listening on 127\.0\.0\.1:(\d+)$/);
+        if (match) { port = Number(match[1]); break; }
+    }
+    assert.ok(port);
+    await rejectOrigin(port, 'https://untrusted.invalid');
+    const native = new WebSocket('ws://127.0.0.1:' + port);
+    assert.equal(JSON.parse((await once(native, 'message'))[0].data).op, 0);
+    native.close();
+} finally {
+    writer.kill();
+    await writerClosed;
+    clearTimeout(writerWatchdog);
 }

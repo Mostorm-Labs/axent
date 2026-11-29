@@ -1,0 +1,2 @@
+{"id":"read-info","ok":true,"result":{"identity":{"deviceId":"mock-device-001","serialNumber":"MOCK001"},"product":{"brand":"Mostorm","model":"MockCam","productType":"cameraDevice"}}}
+{"id":"read-status","ok":true,"result":{"health":"ok"}}

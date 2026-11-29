@@ -43,8 +43,11 @@ observes. Returning an empty vector takes its previous bindings offline.
 Throwing marks the previous snapshot stale until a scan succeeds.
 `host.registered_adapters()` exposes discovery status and binding source.
 `host.candidate_methods(endpoint)` selects the bound adapter's methods. A
-device can decline a candidate at call time. The CLI-facing directory is
-scheduled for stage D. [Registration contract](../../include/axent/core/adapter_registration.hpp)
+device can decline a candidate at call time. The CLI reads this catalog through `devices`, `methods` and `describe`. To expose
+a custom operation through the daemon, attach an `AdapterMethodContract` with
+its effect, request and response JSON schemas, and matching validators. Writes
+require the daemon's explicit grant. A method with only the legacy declaration
+is listed with `callable: false`. [Registration contract](../../include/axent/core/adapter_registration.hpp)
 · [Executable example](../../tests/adapter_registration_test.cpp)
 
 ### Product Extension

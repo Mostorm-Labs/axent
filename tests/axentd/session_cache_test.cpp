@@ -10,6 +10,7 @@
 
 #include "axtp_adapter_test_seam.hpp"
 #include "axent/client/client.hpp"
+#include "axent/adapters/mock_adapter.hpp"
 #include "axent/host/axent_host.hpp"
 #include "core/protocol/wire/inbound_processor.hpp"
 #include "core/protocol/wire/outbound_processor.hpp"
@@ -124,7 +125,9 @@ template<class Predicate> bool eventually(Predicate predicate)
 
 void run()
 {
-    Counters left, right;
+    Counters left, right, shared_id, withdrawn;
+    std::promise<void> unblock_withdrawn;
+    const auto withdrawal_gate = unblock_withdrawn.get_future().share();
     std::promise<void> unblock_left;
     const auto gate = unblock_left.get_future().share();
     axent::AxentHost host;
@@ -136,7 +139,10 @@ void run()
         config.enable_session_health_probe = false;
         return axent::testing::AxtpAdapterTestSeam::make(std::move(config), [&](const auto& selector) {
             const bool slow = selector.serialNumber == "LEFT";
-            return std::make_unique<DeviceTransport>(slow ? left : right, selector.serialNumber,
+            if (selector.serialNumber == "WITHDRAWN")
+                return std::make_unique<DeviceTransport>(withdrawn, selector.serialNumber, withdrawal_gate);
+            auto& counters = selector.serialNumber == "SHARED" ? shared_id : (slow ? left : right);
+            return std::make_unique<DeviceTransport>(counters, selector.serialNumber,
                                                      slow ? gate : std::shared_future<void>{});
         });
     };
@@ -208,6 +214,38 @@ void run()
     require(offers_info("endpoint/RIGHT") && left_a.device_info("endpoint/LEFT", 2s).ok(),
             "a device refusal must preserve candidates and the other binding");
 
+    // Mock and AXTP now use the same provider-local ID for two independent
+    // endpoints. Only the last lease of this real AXTP binding may close HID.
+    std::string registration_error;
+    require(host.register_adapter({std::make_shared<axent::MockAdapter>(), "1", {}}, registration_error),
+            "register second owner of a local ID");
+    auto native = snapshot("SHARED");
+    host.upsert_device(native);
+    auto external = native;
+    external.adapter = "mock";
+    external.endpoint_id = "endpoint/other-provider";
+    host.upsert_device(external);
+    auto native_lease = host.acquire_control_session("probe", "axtp", native.id);
+    auto unrelated = host.acquire_control_session("probe", "mock", native.id);
+    require(native_lease.acquired && unrelated.acquired && shared_id.opens == 1, "both scoped leases open");
+    host.release_session(unrelated.session_id, "unrelated release");
+    require(shared_id.closes == 0, "release of unrelated provider must not close AXTP");
+    unrelated = host.acquire_control_session("probe", "mock", native.id);
+    require(unrelated.acquired, "reopen unrelated binding");
+    host.release_session(native_lease.session_id, "release physical transport");
+    require(shared_id.closes == 1, "last AXTP lease must close its transport even while another provider holds the same local ID");
+    host.release_session(unrelated.session_id, "done");
+
+    auto disappearing = snapshot("WITHDRAWN");
+    host.upsert_device(disappearing);
+    auto opening = std::async(std::launch::async, [&] {
+        return host.acquire_control_session("probe", "axtp", disappearing.id);
+    });
+    require(eventually([&] { return withdrawn.opens == 1; }), "native open entered before withdrawal");
+    disappearing.connection.online = false;
+    host.upsert_device(disappearing);
+    unblock_withdrawn.set_value();
+    require(!opening.get().acquired && withdrawn.closes == 1, "withdrawn cold open leaked its physical transport");
 
 }
 } // namespace

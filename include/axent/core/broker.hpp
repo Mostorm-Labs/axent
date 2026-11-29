@@ -48,6 +48,8 @@ private:
     bool register_owned_adapter(const std::string& name, std::shared_ptr<const AdapterRegistration> module,
                                 bool restrict_methods, bool available);
     Binding binding(const std::string& name) const;
+    ControlOperationPtr dispatch_async(const ControlCommand& command, ControlCallOptions options,
+                                       const std::optional<RouteTarget>& expected_target);
     mutable std::mutex adapters_mutex_;
     std::map<std::string, Binding> adapters_;
 };

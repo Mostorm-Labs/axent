@@ -1,6 +1,15 @@
 # axctl 调用手册
 
-**当前支持的调用。** 在安装了 `axctl` 和 `axentd` 的上位机执行 `axctl info endpoint/mock-primary --json` 即可读取内置模拟设备。成功时 stdout 输出 DeviceInfo，错误时输出含 `ok: false` 和 `error` 的 JSON。两种输出均为单个 JSON 对象，诊断文字在 stderr。
+在上位机执行以下命令，可以从零发现模拟设备并调用一个已注册的方法。示例使用随包内置的 `endpoint/mock-primary`，实际部署请从第一条命令的清单中选择 `online: true` 且 `addressable: true` 的 Endpoint。
+
+```sh
+axctl devices --json
+axctl methods endpoint/mock-primary --json
+axctl describe device.getInfo --target endpoint/mock-primary --json
+axctl call endpoint/mock-primary device.getInfo --json
+```
+
+一次命令在 stdout 输出一个 JSON 对象。`call` 成功时直接返回设备结果；失败时返回 `ok: false` 和 `error`。可用专用命令 `axctl info <endpoint> --json` 调用标准 AXTP `device.getInfo`。
 
 ## 连接上位机
 
@@ -35,7 +44,7 @@ devices_csv = "catalogs/axdp/devices.csv"
 
 CSV 路径相对于 TOML 文件，列名为 `vendorId`、`productId`，值使用十进制。部署方提供对应设备的名单。扫描失败时沿用上次成功的设备清单，日志会记录适配器错误及恢复。看到设备只表示找到了匹配接口。当前发行配置支持 AXDP 发现，AXDP 真机读写安排在阶段 E。设备侧明确拒绝已注册的 AXTP 方法时，调用结果为 `not_supported`。
 
-**后续随包契约。** 以下设计中的设备与方法枚举、通用调用、远程授权及 JSONL 会话待实现。部署时应记录程序、CLI 契约及 AXTP registry 的版本。
+同一回环端点服务本机原生 WebSocket 客户端，拒绝浏览器页面发来的 Origin。默认权限为设备读取。部署者可在显式启动 `axentd --control axtp-ws` 时加 `--allow-device-writes`，对该端点所有获准连接的本机程序开放适配器已登记的普通写方法。固件维护及需要专属流会话的操作保留各自入口。远程认证和加密入口属于后续部署工作。
 
 ## 找到设备和可调用的方法
 
@@ -45,21 +54,40 @@ CSV 路径相对于 TOML 文件，列名为 `vendorId`、`productId`，值使用
 | --- | --- |
 | `axctl devices --json` | 读取 daemon 后台扫描的最新设备快照，按在线状态和 Endpoint 选择具体实例；多台同款设备可有相同 VID/PID。 |
 | `axctl methods <endpoint> --json` | 读取所选目标绑定的适配器及其候选方法，核对定义来源、作用域与权限。 |
-| `axctl describe <method> --json` | 读取该版本的方法说明、参数和结果 schema、读写副作用及幂等性。 |
+| `axctl describe <method> --json` | 读取该版本的方法说明、参数和结果 schema、读写副作用及幂等性。可加 `--target <endpoint>` 选择该设备的定义；同名但契约冲突时必须指定目标。 |
 | `axctl info <endpoint> --json` | 对支持标准 `device.getInfo` 的 Endpoint 读取设备信息。结果按该版本的方法 schema 解释。 |
 | `axctl call <endpoint> <method> --params-file <file> --json` | 从 UTF-8 文件读取一个 JSON 参数对象，通过校验后提交。 |
+
+清单中的 `bindingSource`、`adapter` 和 `version` 标明绑定与方法的来源。`scanStale` 表示该适配器上次扫描失败。方法条目包含 `callable`、`permission`、`sideEffect`、`idempotent` 和 `completion`。只提交 `callable: true` 的方法。`idempotent: null` 表示适配器没有声明幂等性。`describe` 返回标准 AXTP 方法的 `schemaFormat: "axtp-object-v1"`；从 `requestSchema.name`、`responseSchema.name` 开始查各自的 `definitions`，按字段的 `type`、`required`、`enum`、`min` 和 `max` 理解嵌套结构。自定义方法可返回 `schemaFormat: "json-schema"` 和模块提供的两个 JSON Schema。固定 runtime 无法校验一部分仅用 `schema` 指定元素类型的数组字段。这些字段带有 `codecSupported: false`。如果请求或结果必须包含这样的字段（例如 `network.getInterfaces` 的结果），目录给出 `callable: false` 和 `unavailableReason: "unsupported_schema"`。可选字段省略时仍可校验。
 
 先检查目标的 `methods`，再用 `describe` 确认必填项、类型、枚举和单位。设备重连或切换目标时重新查询能力。若 `device.getInfo` 已公布且参数 schema 接受空对象，将 `{}` 写入 `params.json`，即可执行 `axctl call "$endpoint" device.getInfo --params-file params.json --json`。`$endpoint` 取刚才选定的目标。标准方法与扩展方法均保留目录中的完整名称。
 
 候选方法按适配器确定。AXTP 使用协议注册表，AXDP 使用适配器已接入的 SDK 接口。具体设备可以不支持目录中的某个方法。AXTP 设备答复不支持，或 AXDP SDK 调用报错、未在截止时间内返回所需结果时，对外均为 `not_supported`（设备不支持）。该次结果不应让自动化永久屏蔽同型号设备的这个方法。已下发的写入遇到无回包时，保留结果未知，禁止自动补发。
 
-`--json` 的 stdout 只输出一个 JSON 结果或结构化错误。将 stdout 和 stderr 分开采集，日志和诊断从 stderr 读取。每次单独执行命令会建立一次连接。连续调用可使用长会话。
+`--json` 的 stdout 只输出一个 JSON 结果或结构化错误。将 stdout 和 stderr 分开采集，日志和诊断从 stderr 读取。单次命令默认期限为 5000 毫秒，`--timeout-ms` 接受 1–60000 毫秒。`call` 省略 `--params-file` 时发送空对象。每次单独执行命令会建立一次连接。连续调用可使用长会话。
+
+## 直接使用 AXTP over WebSocket
+
+复用现有 AXTP Hello、Identify、Identified 握手。请求使用 op 7，每条请求在同一连接有独立的 `d.id`，响应以 op 8 和相同 ID 返回。以下方法已经在控制端点登记。
+
+| 方法 | 私有 ID | 路由与参数 |
+| --- | --- | --- |
+| `axent.listDevices` | `0x7fa1` | 省略 `m`，`params={}`。返回 `devices` 数组。 |
+| `axent.listMethods` | `0x7fa2` | 省略 `m`，传 `{"target":"endpoint/mock-primary"}`。返回 `methods` 数组。 |
+| `axent.describeMethod` | `0x7fa3` | 省略 `m`，传 `method` 和可选 `target`。|
+| `axent.call` | `0x7fa4` | 在 `m.src`、`m.dst` 指定调用方和目标；传方法名、参数对象、剩余毫秒数（1–60000）。 |
+
+```json
+{"sid":"<协商的 SID>","op":7,"m":{"src":"ep_agent","dst":"endpoint/mock-primary"},"d":{"id":42,"method":"axent.call","params":{"method":"status.get","params":{},"timeoutMs":3000}}}
+```
+
+先检查 AXTP 的 `d.status.code`。对 `axent.call`，外层成功表示已取得调用报告，继续检查 `d.result.ok`。为真时，设备数据在 `d.result.result`；为假时，`d.result.error` 给出业务码、交付状态和可重试性。启动时已注册且具有完整开放契约的标准设备方法也可直接作为 `d.method` 发送，保留 `m.src`、`m.dst`，`d.params` 直接传业务参数。它们共用设备队列、校验和权限，返回标准 AXTP 结果与错误码。`device.getInfo` 保留原生兼容入口。自动化需要区分“未下发”和“结果未知”时使用 `axent.call`。运行期间新增的适配器方法也可通过该入口调用。调用方提供的 `m.src` 用于路由。
 
 ## 单连接并发调用
 
 启动 `axctl session --jsonl`，保持子进程的 stdin 和 stdout 打开。该进程复用一条 AXTP WebSocket 连接。JSON Lines 定义调用方与子进程之间的本地管道格式。直接连接 WebSocket 的客户端使用随包 AXTP profile。v1 会话内部处理 AXTP 事件，stdout 只交付请求的终态。`$defs.request`、`$defs.success`、`$defs.failure` 分别描述请求、成功和失败行。[随包 v1 JSON Schema](axctl-session-v1.schema.json)
 
-stdin 的每行是一个 UTF-8 JSON 对象，以换行结束。请求含 `id`、`target`、`method`、`params`，其中 `id` 是调用方生成的非空字符串，在整个会话中唯一。为每个请求保存待处理记录，再写入并刷新管道。可以连续发出多个独立读请求。例中的两个目标代表夹具清单中不同的 Endpoint。
+stdin 的每行是一个 UTF-8 JSON 对象，以换行结束。请求含 `id`、`target`、`method`、`params`，其中 `id` 是调用方生成的非空字符串，在整个会话中唯一。可选 `timeoutMs` 覆盖本行期限，取值 1–60000，从 CLI 接收整行开始计时。进程最多同时处理 8 条请求，满载时暂停读入。daemon 的设备操作还受限于每条真实 WS 连接 8 个在途请求、全局 64 个在途请求，以及每个设备 32 个排队请求。服务端准入已满时返回 `busy`。单行和参数文件各限 1 MiB，JSON 最深 128 层；单会话最多保存 65536 个唯一 ID，ID 文本最多共 8 MiB。为每个请求保存待处理记录，再写入并刷新管道。可以连续发出多个独立请求。同一设备按 Host 收到请求的顺序执行。后一项写入依赖前一项结果时，应等到前一条终态再提交。例中的两个目标代表夹具清单中不同的 Endpoint。
 
 ```jsonl
 {"id":"read-1","target":"ep_left","method":"device.getInfo","params":{}}
@@ -104,10 +132,14 @@ stdout 每条终态按请求 `id` 关联。成功行含 `id`、`ok: true`、`res
 
 会话中可关联的请求错误只影响对应行。会话级错误使用上述非零退出码。单个请求的交付状态以已收到的终态行为准。调用方从机器输出读取稳定的 `error.code`，stderr 的诊断文本供人排查。
 
-## 随包内容与离线验收
+## 安装与离线验收
 
-发行包应附版本清单、本手册、启动上位机服务的配置示例、匹配的机器可读方法与错误 schema、可离线启动的模拟设备夹具，以及输入和预期输出样例。夹具需列明 Endpoint、可见能力、测试身份、模拟的拒绝与断连条件。运维人员用发行包提供的启动命令运行夹具模式的服务一次，调用方即可在无源码、无互联网、无真机的环境执行下列验收。
+从独立构建目录执行 `cmake --install build --component AxentControl --prefix <安装目录>`。安装目录下的 `bin` 包含两个程序，`share/axctl` 包含本手册、版本清单、发现配置、JSONL schema、固定版本的协议方法与错误注册表及示例。安装后的上位机无需源码或网络即可执行以下命令（从安装目录运行）。
 
-1. 用 `devices`、`methods`、`describe` 从零发现只读方法及参数。用 `info` 和 `call` 获取同一目标的结果，按随包 schema 校验。在回环与显式 `--connect` 下重复。
-2. 对一个 `session` 连发两条查询，用夹具控制响应顺序。核对全部 ID 和终态、stdout 的逐行可解析性、stderr 日志，以及 EOF 排空退出码。
-3. 注入鉴权拒绝、非法输入，以及“写入已经执行但回复丢失”。分别核对结构化错误、交付状态和进程退出码，通过夹具执行计数确认丢失回复的写入只发生一次。
+```sh
+bin/axctl devices --json
+bin/axctl methods endpoint/mock-primary --json
+bin/axctl session --jsonl < share/axctl/examples/mock.requests.jsonl
+```
+
+按 `id` 将终态与 `share/axctl/examples/mock.expected.jsonl` 比较。包内注册表描述固定版本协议，正在运行的 Host 的 `methods` 和 `describe` 决定当前设备、模块和权限可用的子集。Windows 调用对应的 `.exe`。C++ 上位机从同一版头文件重新编译后可直接链接 `axent::client`，在同一连接并发调用 `Client::call`。

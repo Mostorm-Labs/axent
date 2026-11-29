@@ -1,0 +1,16 @@
+{
+  "package": "AxentControl",
+  "axentVersion": "@Axent_VERSION@",
+  "cliSchemaVersion": 1,
+  "runtime": {
+    "version": "@runtime_version@",
+    "commit": @runtime_commit_json@,
+    "generatedManifestSha256": "@runtime_manifest_sha256@"
+  },
+  "axtpSpec": {"version": "@spec_version@", "tag": "@spec_tag@", "commit": "@spec_commit@"},
+  "sha256": {
+    "method_registry.generated.json": "@method_registry_sha256@",
+    "schema.generated.json": "@schema_sha256@",
+    "error_code.generated.json": "@error_code_sha256@"
+  }
+}

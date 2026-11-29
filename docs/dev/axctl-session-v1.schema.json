@@ -16,7 +16,8 @@
         "id": { "$ref": "#/$defs/nonEmptyString" },
         "target": { "$ref": "#/$defs/nonEmptyString" },
         "method": { "$ref": "#/$defs/nonEmptyString" },
-        "params": { "type": "object" }
+        "params": { "type": "object" },
+        "timeoutMs": { "type": "integer", "minimum": 1, "maximum": 60000 }
       }
     },
     "success": {

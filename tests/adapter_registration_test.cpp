@@ -19,7 +19,8 @@ void require(bool condition, const char* reason)
 
 class Meter final : public axent::Adapter {
 public:
-    axent::AdapterMetadata metadata() const override { return {"meter", "Test meter", true, {}}; }
+    explicit Meter(std::string provider = "meter") : provider_(std::move(provider)) {}
+    axent::AdapterMetadata metadata() const override { return {provider_, "Test meter", true, {}}; }
     std::vector<axent::Capability> capabilities() const override { return {}; }
     std::vector<axent::DeviceSnapshot> discover() override
     {
@@ -33,8 +34,8 @@ public:
         for (const auto* id : {"first", "second"}) {
             axent::DeviceSnapshot device;
             device.id = id;
-            device.adapter = "meter";
-            device.endpoint_id = id;
+            device.adapter = provider_;
+            device.endpoint_id = provider_ == "meter" ? id : provider_ + "/" + id;
             device.connection.online = true;
             devices.push_back(std::move(device));
         }
@@ -49,6 +50,10 @@ public:
     axent::ControlOperationPtr call_async(const axent::AdapterControlRequest& request,
                                           axent::ControlCallOptions) override
     {
+        if (request.params.contains("holdSubmission")) {
+            entered.set_value();
+            release.get_future().wait_for(3s);
+        }
         if (request.params.contains("defer")) return deferred.operation();
         return axent::make_completed_control_operation(call(request.device_id, request.method, request.params));
     }
@@ -57,10 +62,43 @@ public:
     {
         throw std::logic_error("unregistered firmware route");
     }
+    const std::string provider_;
     std::atomic<unsigned> calls{0};
     std::atomic<bool> fail{false}, empty{false}, wait{false};
     std::promise<void> entered, release;
 };
+
+void scoped_control_leases()
+{
+    axent::AxentHost host;
+    require(host.start(), "start scoped control host");
+    auto left = std::make_shared<Meter>("left");
+    auto right = std::make_shared<Meter>("right");
+    std::string error;
+    for (const auto& provider : {left, right}) {
+        require(host.register_adapter({provider, "1", {{"meter.read", {}, "Empty", "Reading", "reply"}}}, error),
+                "register overlapping provider-local addresses");
+    }
+    require(!host.acquire_session({"probe", "first", false}).acquired, "unqualified ambiguous ID must stay closed");
+    auto a = host.acquire_control_session("probe", "left", "first");
+    auto b = host.acquire_control_session("probe", "right", "first");
+    require(a.acquired && b.acquired && a.session_id != b.session_id, "both qualified bindings need distinct leases");
+    require(host.call_endpoint({"src","right/first","meter.read",{}}, {}, a.session_id)->wait().body
+                 .value("delivery", "") == "not_sent", "cross-adapter lease must fail before sending");
+    auto submitted = left->entered.get_future();
+    auto blocked = std::async(std::launch::async, [&] {
+        return host.call_endpoint({"src","left/first","meter.read",{{"holdSubmission",true}}}, {}, a.session_id)->wait();
+    });
+    require(submitted.wait_for(1s) == std::future_status::ready, "left adapter admitted");
+    auto other = host.call_endpoint({"src","right/first","meter.read",{}}, {}, b.session_id)->wait();
+    left->release.set_value();
+    require(other.status == axent::ControlStatus::Ok && blocked.get().status == axent::ControlStatus::Ok &&
+            left->calls == 1 && right->calls == 1, "provider-local ID collision must not block or redirect either module");
+    host.release_session(a.session_id, "complete left");
+    require(host.call_endpoint({"src","right/first","meter.read",{}}, {}, b.session_id)->wait().status ==
+                axent::ControlStatus::Ok, "releasing left must preserve right binding");
+    host.release_session(b.session_id, "complete right");
+}
 
 void run()
 {
@@ -74,10 +112,18 @@ void run()
             "mock device.getInfo must use the pinned AXTP schema and ID");
     auto module = std::make_shared<Meter>();
     axent::AdapterRegistration registration{module, "test/v1", {{"meter.read", {}, "Empty", "Reading", "reply"}}};
+    auto policy = std::make_shared<axent::AdapterMethodContract>();
+    policy->effect = axent::MethodEffect::Read;
+    registration.methods.front().contract = policy;
     std::string error;
     require(host.register_adapter(registration, error), "register external adapter");
     require(!host.register_adapter(registration, error) && !error.empty(), "duplicate registration");
-    const auto catalog = host.registered_adapters();
+    policy->effect = axent::MethodEffect::Write;
+    require(host.candidate_methods("first").at(0).contract->effect == axent::MethodEffect::Read,
+            "caller-owned metadata changed a published permission");
+    const auto snapshot = host.catalog_snapshot();
+    require(snapshot.devices.size() == 3, "catalog includes both module devices and mock");
+    const auto& catalog = snapshot.adapters;
     require(std::any_of(catalog.begin(), catalog.end(), [](const auto& record) {
         return record.metadata.name == "mock" && record.binding_source == "mock_fixture";
     }), "built-in binding source");
@@ -95,6 +141,25 @@ void run()
     require(call("first", "other.method").status == axent::ControlStatus::NotSupported, "method admission");
     require(call("first", "firmware.update").status == axent::ControlStatus::NotSupported, "firmware admission");
     require(module->calls == 2, "unregistered method reached SDK");
+    const auto lease = host.acquire_session({"controller", "first", false});
+    require(lease.acquired, "open first physical device");
+    auto refused = host.call_endpoint({"controller", "second", "meter.read", {}}, {}, lease.session_id)->wait();
+    require(refused.body.value("delivery", "") == "not_sent" && module->calls == 2,
+            "an addressed call must never move to a different physical device than its lease");
+    require(host.call_endpoint({"controller", "first", "meter.read", {}}, {}, lease.session_id)->wait().status ==
+            axent::ControlStatus::Ok, "leased addressed call");
+    auto missing_method = host.call_endpoint({"controller", "first", "unregistered", {}}, {}, lease.session_id)->wait();
+    require(missing_method.body.value("delivery", "") == "not_sent", "a Broker rejection precedes SDK dispatch");
+    auto admin = host.call_endpoint({"controller", "first", "devices.list", {}}, {}, lease.session_id)->wait();
+    require(admin.status != axent::ControlStatus::Ok && admin.body.value("delivery", "") == "not_sent",
+            "a device lease cannot select management commands");
+    axent::ControlCallOptions expired;
+    expired.deadline = std::chrono::steady_clock::now();
+    auto late = host.call_endpoint({"controller", "first", "meter.read", {}}, expired, lease.session_id)->wait();
+    require(late.body.value("delivery", "") == "not_sent" && module->calls == 3, "expired lease call reached adapter");
+    host.release_session(lease.session_id, "done");
+    require(host.call_endpoint({"controller", "first", "meter.read", {}}, {}, lease.session_id)->wait().status ==
+            axent::ControlStatus::NotFound, "released lease accepted a request");
     module->fail = true;
     host.refresh_devices();
     require(host.discovery_errors().at("meter") == "descriptor read failed" &&
@@ -133,6 +198,6 @@ void run()
 
 int main()
 {
-    try { run(); }
+    try { scoped_control_leases(); run(); }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
 }

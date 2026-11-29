@@ -6,6 +6,57 @@
 
 namespace axent {
 
+AdapterMethod MockAdapter::local_method(const std::string& name)
+{
+    using Json = nlohmann::json;
+    AdapterMethod result{name, {}, {}, {}, "adapter_result"};
+    auto contract = std::make_shared<AdapterMethodContract>();
+    result.contract = contract;
+    if (name == "firmware.update") {
+        contract->effect = MethodEffect::Maintenance;
+        return result;
+    }
+    Json fields;
+    if (name == "status.get") {
+        result.response_schema = "MockStatus";
+        contract->description = "Read the simulated device health.";
+        fields = {{"health", "string"}};
+    } else if (name == "identity.get") {
+        result.response_schema = "MockIdentity";
+        contract->description = "Read the simulated device serial number and model.";
+        fields = {{"serialNumber", "string"}, {"model", "string"}};
+    } else if (name == "stream.flowControl.get") {
+        result.response_schema = "MockFlowControl";
+        contract->description = "Read the simulated stream's pause state and dropped-frame count.";
+        fields = {{"paused", "boolean"}, {"dropped", "integer"}};
+    } else {
+        return result;
+    }
+    result.request_schema = "Empty";
+    contract->effect = MethodEffect::Read;
+    contract->idempotent = true;
+    contract->request_definition = {{"type", "object"}, {"maxProperties", 0}};
+    contract->validate_request = [](const Json& value) { return value.is_object() && value.empty(); };
+    Json properties = Json::object(), required = Json::array();
+    for (const auto& field : fields.items()) {
+        properties[field.key()] = {{"type", field.value()}};
+        required.push_back(field.key());
+    }
+    contract->response_definition = {{"type", "object"}, {"properties", properties}, {"required", required}};
+    contract->validate_response = [fields](const Json& value) {
+        if (!value.is_object()) return false;
+        for (const auto& field : fields.items()) {
+            const auto item = value.find(field.key());
+            if (item == value.end() ||
+                (field.value() == "string" && !item->is_string()) ||
+                (field.value() == "boolean" && !item->is_boolean()) ||
+                (field.value() == "integer" && !item->is_number_integer())) return false;
+        }
+        return true;
+    };
+    return result;
+}
+
 AdapterMetadata MockAdapter::metadata() const
 {
     return {"mock", "Mock Adapter", true, ""};

@@ -68,6 +68,7 @@ struct DeviceControlOptions {
     bool axtp_ws = false;
     bool on_demand = false;
     bool system_service = false;
+    bool allow_device_writes = false;
     std::chrono::milliseconds idle_timeout{60000};
     std::chrono::milliseconds session_idle{30000};
 };
@@ -125,6 +126,10 @@ axent::CliParseResult<axent::AxentdCliOptions> parse_options(int argc, char** ar
             ++i;
             continue;
         }
+        if (token == "--allow-device-writes") {
+            control.allow_device_writes = true;
+            continue;
+        }
         if (token == "--on-demand" || token == "--system-service") {
             bool& enabled = token == "--on-demand" ? control.on_demand : control.system_service;
             if (enabled) return error("repeated " + std::string(token));
@@ -160,7 +165,7 @@ axent::CliParseResult<axent::AxentdCliOptions> parse_options(int argc, char** ar
         arguments.push_back(argv[i]);
     }
     if (!control.axtp_ws) {
-        if (control.on_demand || control.system_service || explicit_idle || explicit_session_idle) {
+        if (control.on_demand || control.system_service || control.allow_device_writes || explicit_idle || explicit_session_idle) {
             return error("device service options require --control axtp-ws");
         }
         return axent::parse_axentd_cli(static_cast<int>(arguments.size()), arguments.data());
@@ -192,6 +197,7 @@ std::string usage()
         "  --config <file>          Load daemon discovery settings (TOML)\n"
         "  --control axtp-ws        Serve AXTP on loopback (default port 6061, 0 for automatic)\n"
         "  --on-demand              Exit after all clients and work have been idle\n"
+        "  --allow-device-writes    Enable registered local write methods for native WS clients\n"
         "  --system-service         Run until stopped by the service manager\n"
         "  --idle-timeout-ms <ms>   On-demand process idle grace (default 60000)\n"
         "  --session-idle-ms <ms>   Retain idle device sessions for this long (default 30000)\n";
@@ -348,7 +354,7 @@ int main(int argc, char** argv)
         std::string mode = "foreground";
         if (control.on_demand) mode = "on_demand";
         if (control.system_service) mode = "service";
-        device_control = std::make_unique<axent::daemon::DeviceInfoControl>(host, control.session_idle, mode);
+        device_control = std::make_unique<axent::daemon::DeviceInfoControl>(host, control.session_idle, mode, control.allow_device_writes);
         started = device_control->start(parsed.options.bind_host, port);
 #ifdef _WIN32
         if (started && port == 0) {

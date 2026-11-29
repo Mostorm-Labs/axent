@@ -1,126 +1,204 @@
 #include <charconv>
 #include <chrono>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <limits>
+#include <optional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
 
-#include <nlohmann/json.hpp>
-
-#include "axent/client/client.hpp"
+#include "session.hpp"
 
 namespace {
 
-constexpr auto request_timeout = std::chrono::seconds(5);
+using namespace axent;
+using Milliseconds = std::chrono::milliseconds;
 
 void print_help()
 {
-    std::cout << "Usage: axctl [--connect <ws-url>] info <endpoint> [--json]\n"
-              << "       axctl service start [--json]\n"
-              << "Local info reuses a running host or starts axentd on demand (127.0.0.1:6061).\n"
+    std::cout << "Usage: axctl [--connect <ws-url>] [--timeout-ms <1..60000>] <command>\n"
+              << "  devices [--json]\n"
+              << "  methods <endpoint> [--json]\n"
+              << "  describe <method> [--target <endpoint>] [--json]\n"
+              << "  info <endpoint> [--json]\n"
+              << "  call <endpoint> <method> [--params-file <file>] [--json]\n"
+              << "  session --jsonl\n"
+              << "  service start [--json]\n"
+              << "Local queries reuse a running host or start axentd on demand (127.0.0.1:6061).\n"
               << "--connect only connects to the given AXTP WebSocket endpoint.\n";
+}
+
+bool positive_integer(std::string_view text, int maximum, int& result)
+{
+    const auto end = text.data() + text.size();
+    const auto parsed = std::from_chars(text.data(), end, result);
+    return parsed.ec == std::errc{} && parsed.ptr == end && result > 0 && result <= maximum;
 }
 
 bool local_setting(const char* name, int maximum, int& value)
 {
     const char* raw = std::getenv(name);
-    if (!raw) return true;
-    std::string_view text(raw);
-    const auto end = text.data() + text.size();
-    const auto parsed = std::from_chars(text.data(), end, value);
-    return parsed.ec == std::errc{} && parsed.ptr == end && value > 0 && value <= maximum;
+    return !raw || positive_integer(raw, maximum, value);
 }
 
-int report_error(int exit_code, const std::string& code, const std::string& delivery,
-                 bool retryable, const std::string& message)
+struct Options {
+    std::vector<std::string> args;
+    std::optional<std::string> url, params_file, target;
+    Milliseconds timeout{5000};
+    bool help = false;
+    bool json = false;
+    bool jsonl = false;
+};
+
+Options parse_options(int argc, char* argv[])
 {
-    const nlohmann::json error{
-        {"code", code}, {"delivery", delivery}, {"retryable", retryable}, {"message", message}};
-    std::cout << nlohmann::json{{"ok", false}, {"error", error}}.dump() << '\n';
-    std::cerr << "axctl: " << message << '\n';
-    return exit_code;
+    Options options;
+    bool timeout_set = false;
+    for (int i = 1; i < argc; ++i) {
+        const std::string token = argv[i];
+        if (token == "--help" || token == "-h") { options.help = true; return options; }
+        if (token == "--json") { options.json = true; continue; }
+        if (token == "--jsonl") { options.jsonl = true; continue; }
+        if (token == "--connect" || token == "--target" || token == "--params-file" || token == "--timeout-ms") {
+            if (++i == argc || argv[i][0] == '\0' || argv[i][0] == '-') {
+                throw std::invalid_argument("expected a value for " + token);
+            }
+            if (token == "--timeout-ms") {
+                int ms;
+                if (timeout_set || !positive_integer(argv[i], 60000, ms)) {
+                    throw std::invalid_argument("--timeout-ms requires one integer from 1 to 60000");
+                }
+                options.timeout = Milliseconds(ms);
+                timeout_set = true;
+            } else {
+                auto& value = token == "--connect" ? options.url :
+                              token == "--target" ? options.target : options.params_file;
+                if (value) throw std::invalid_argument("duplicate option " + token);
+                value = argv[i];
+            }
+        } else if (token.empty() || token.front() == '-') {
+            throw std::invalid_argument("invalid argument: " + token);
+        } else {
+            options.args.push_back(token);
+        }
+    }
+
+    if (options.args.empty()) throw std::invalid_argument("expected a command. See axctl --help");
+    const auto& name = options.args[0];
+    const auto size = options.args.size();
+    if (name == "service") {
+        if (size != 2 || options.args[1] != "start" || options.url) {
+            throw std::invalid_argument("service start requires the local service");
+        }
+    } else if (name == "devices" || name == "session") {
+        if (size != 1) throw std::invalid_argument(name + " takes no positional arguments");
+    } else if (name == "info" || name == "methods" || name == "describe") {
+        if (size != 2) throw std::invalid_argument(name + " requires one argument");
+    } else if (name == "call") {
+        if (size != 3) throw std::invalid_argument("expected call <endpoint> <method>");
+    } else {
+        throw std::invalid_argument("unknown command: " + name);
+    }
+    if (options.params_file && name != "call") throw std::invalid_argument("--params-file is only valid for call");
+    if (options.target && name != "describe") throw std::invalid_argument("--target is only valid for describe");
+    if (options.jsonl != (name == "session") || (options.jsonl && options.json)) {
+        throw std::invalid_argument("session requires --jsonl and emits JSON Lines");
+    }
+    return options;
 }
 
-int usage_error(const std::string& message)
+std::string read_params(const std::optional<std::string>& file)
 {
-    return report_error(2, "invalid_argument", "not_sent", false, message);
+    if (!file) return "{}";
+    std::ifstream input(std::filesystem::u8path(*file), std::ios::binary);
+    if (!input) throw std::invalid_argument("cannot open params file " + *file);
+    std::string text(cli::max_input_bytes + 1, '\0');
+    input.read(text.data(), static_cast<std::streamsize>(text.size()));
+    if (input.bad()) throw std::invalid_argument("could not read params file " + *file);
+    text.resize(static_cast<std::size_t>(input.gcount()));
+    if (text.size() > cli::max_input_bytes) throw std::invalid_argument("params file exceeds 1 MiB");
+    auto body = cli::parse_input_json(text);
+    if (!body.is_object()) throw std::invalid_argument("params file must contain a JSON object");
+    return body.dump();
 }
 
-int exit_code_for(axent::client::Failure failure)
+client::Result connect(client::Client& client, const Options& options)
 {
-    using axent::client::Failure;
-    switch (failure) {
-    case Failure::None: return 0;
+    if (options.url) return client.connect(*options.url, "ep_axctl", options.timeout);
+    client::LocalOptions local;
+    int port = local.port;
+    int idle_ms = static_cast<int>(local.idle_timeout.count());
+    if (!local_setting("AXENT_LOCAL_PORT", 65535, port) ||
+        !local_setting("AXENT_DAEMON_IDLE_MS", std::numeric_limits<int>::max(), idle_ms)) {
+        throw std::invalid_argument("invalid AXENT_LOCAL_PORT or AXENT_DAEMON_IDLE_MS");
+    }
+    local.port = static_cast<std::uint16_t>(port);
+    local.idle_timeout = Milliseconds(idle_ms);
+    local.system_service = options.args.front() == "service";
+    return client.connect_local(local, "ep_axctl", options.timeout);
+}
+
+int report(const client::Result& result, bool jsonl)
+{
+    if (result.ok()) {
+        std::cout << result.result_json << '\n';
+        return 0;
+    }
+    if (!jsonl) {
+        const nlohmann::json error{{"ok", false}, {"error", cli::error_json(result)}};
+        std::cout << error.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace) << '\n';
+    }
+    std::cerr << "axctl: " << result.message << '\n';
+    using client::Failure;
+    switch (result.failure) {
     case Failure::InvalidArgument: return 2;
     case Failure::Connection: return 3;
     case Failure::Forbidden: return 4;
     case Failure::Remote: return 5;
     case Failure::Unknown: return 6;
+    case Failure::None: return 0;
     }
     return 6;
 }
-
 } // namespace
 
 int main(int argc, char* argv[])
 {
-    std::string connect_url;
-    std::vector<std::string> positional;
-    for (int i = 1; i < argc; ++i) {
-        const std::string argument = argv[i];
-        if (argument == "--help" || argument == "-h") {
-            print_help();
-            return 0;
+    bool jsonl = false;
+    try {
+        const auto options = parse_options(argc, argv);
+        if (options.help) { print_help(); return 0; }
+        jsonl = options.jsonl;
+        const auto& args = options.args;
+        const auto params = read_params(options.params_file);
+        axent::client::Client client;
+        const auto deadline = std::chrono::steady_clock::now() + options.timeout;
+        auto result = connect(client, options);
+        if (!result.ok() || args.front() == "service") return report(result, jsonl);
+        if (jsonl) {
+            return axent::cli::run_session([&](const auto& target, const auto& method,
+                                                const auto& body, auto timeout) {
+                return client.call(target, method, body, timeout);
+            }, options.timeout, std::cin, std::cout, std::cerr);
         }
-        if (argument == "--connect") {
-            if (!connect_url.empty() || i + 1 == argc || argv[i + 1][0] == '-' ||
-                argv[i + 1][0] == '\0') {
-                return usage_error("--connect requires one WebSocket URL");
-            }
-            connect_url = argv[++i];
-        } else if (argument == "--json") {
-            // Device info is emitted as JSON by default.
-            continue;
-        } else if (!argument.empty() && argument.front() == '-') {
-            return usage_error("unknown option: " + argument);
-        } else {
-            positional.push_back(argument);
-        }
+        const auto remaining = std::chrono::ceil<Milliseconds>(deadline - std::chrono::steady_clock::now());
+        if (remaining.count() <= 0) {
+            result.failure = axent::client::Failure::Connection;
+            result.code = "timeout";
+            result.delivery = "not_sent";
+            result.retryable = true;
+            result.message = "command deadline expired before submission";
+        } else if (args[0] == "devices") result = client.devices(remaining);
+        else if (args[0] == "methods") result = client.methods(args[1], remaining);
+        else if (args[0] == "describe") result = client.describe(args[1], remaining, options.target.value_or(""));
+        else if (args[0] == "info") result = client.device_info(args[1], remaining);
+        else result = client.call(args[1], args[2], params, remaining);
+        return report(result, false);
+    } catch (const std::invalid_argument& e) {
+        return report(axent::cli::invalid_argument(e.what()), jsonl);
     }
-
-    const bool start_service = positional == std::vector<std::string>{"service", "start"};
-    if (!start_service && (positional.size() != 2 || positional[0] != "info" || positional[1].empty())) {
-        return usage_error("expected info <endpoint> or service start. See axctl --help");
-    }
-    if (start_service && !connect_url.empty()) {
-        return usage_error("service start manages the local service and cannot take --connect");
-    }
-    axent::client::Client client;
-    axent::client::Result result;
-    if (!connect_url.empty()) {
-        result = client.connect(connect_url, "ep_axctl", request_timeout);
-    } else {
-        axent::client::LocalOptions options;
-        int port = options.port;
-        int idle_ms = static_cast<int>(options.idle_timeout.count());
-        if (!local_setting("AXENT_LOCAL_PORT", 65535, port) ||
-            !local_setting("AXENT_DAEMON_IDLE_MS", std::numeric_limits<int>::max(), idle_ms)) {
-            return usage_error("invalid AXENT_LOCAL_PORT or AXENT_DAEMON_IDLE_MS");
-        }
-        options.port = static_cast<std::uint16_t>(port);
-        options.idle_timeout = std::chrono::milliseconds(idle_ms);
-        options.system_service = start_service;
-        result = client.connect_local(options, "ep_axctl", request_timeout);
-    }
-    if (result.ok() && !start_service) {
-        result = client.device_info(positional[1], request_timeout);
-    }
-    if (!result.ok()) {
-        return report_error(exit_code_for(result.failure), result.code, result.delivery,
-                            result.retryable, result.message);
-    }
-    std::cout << result.result_json << '\n';
-    return 0;
 }

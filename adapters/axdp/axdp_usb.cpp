@@ -51,6 +51,31 @@ std::optional<std::int32_t> input_value(const Json& params, const MethodDefiniti
     return {};
 }
 
+std::shared_ptr<const AdapterMethodContract> public_contract(const MethodDefinition& def)
+{
+    auto c = std::make_shared<AdapterMethodContract>();
+    c->effect = def.write ? MethodEffect::Write : MethodEffect::Read;
+    if (!def.write) c->idempotent = true;
+    c->description = std::string(def.write ? "Set " : "Read ") +
+                     (def.boolean ? "human detection blind mode." : "prompt tone volume.");
+    Json scalar = def.boolean ? Json{{"type", "boolean"}} :
+                                Json{{"type", "integer"}, {"minimum", INT32_MIN}, {"maximum", INT32_MAX}};
+    Json value_schema{{"type", "object"}, {"required", {def.key}}, {"properties", {{def.key, scalar}}},
+                      {"additionalProperties", false}};
+    c->request_definition = def.write ? value_schema : Json{{"type", "object"}, {"maxProperties", 0}};
+    c->response_definition = def.write ?
+        Json{{"type", "object"}, {"required", {"acknowledged"}}, {"properties", {{"acknowledged", {{"const", true}}}}}} :
+        value_schema;
+    c->validate_request = [def](const Json& value) {
+        return def.write ? input_value(value, def).has_value() : value.is_object() && value.empty();
+    };
+    c->validate_response = [def](const Json& value) {
+        return def.write ? value.is_object() && value.contains("acknowledged") && value.at("acknowledged") == true
+                         : input_value(value, def).has_value();
+    };
+    return c;
+}
+
 std::string serial_key(const Descriptor& d) {
     std::ostringstream out;
     out << std::hex << std::setfill('0') << std::setw(4) << d.vendorId << '-' << std::setw(4) << d.productId
@@ -412,7 +437,7 @@ AdapterRegistration make_registration(std::filesystem::path csv, Enumerate enume
             throw std::invalid_argument("empty AXDP SDK binding");
         const auto schema = def.boolean ? "HumanDetectionBlind" : "PromptToneVolume";
         registration.methods.push_back({def.name, std::nullopt, def.write ? schema : "Empty",
-                                        def.write ? "Acknowledgement" : schema, def.callback});
+                                        def.write ? "Acknowledgement" : schema, def.callback, public_contract(def)});
     }
     registration.adapter = std::make_shared<UsbAdapter>(std::move(csv), std::move(enumerate),
                                                         std::move(methods), std::move(trace));

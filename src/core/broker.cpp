@@ -207,6 +207,12 @@ ControlOperationPtr Broker::dispatch_async(
     const ControlCommand& command,
     ControlCallOptions options)
 {
+    return dispatch_async(command, options, std::nullopt);
+}
+
+ControlOperationPtr Broker::dispatch_async(const ControlCommand& command, ControlCallOptions options,
+                                           const std::optional<RouteTarget>& expected_target)
+{
     if (!options.deadline.has_value()) {
         const auto now = std::chrono::steady_clock::now();
         options.deadline = options.timeout <= std::chrono::milliseconds::zero()
@@ -215,18 +221,24 @@ ControlOperationPtr Broker::dispatch_async(
     }
     middleware_.before_dispatch(command);
 
+    auto reject = [&](ControlStatus status, const char* reason) {
+        nlohmann::json body{{"error", reason}};
+        if (expected_target) body["delivery"] = "not_sent";
+        return make_completed_control_operation({status, std::move(body)});
+    };
     ControlOperationPtr operation;
     Binding selected;
     try {
         if (flow_control_.snapshot().paused) {
             flow_control_.record_drop();
-            operation = make_completed_control_operation(
-                {ControlStatus::Unavailable, {{"error", "flow paused"}}});
+            operation = reject(ControlStatus::Unavailable, "flow paused");
         } else if (command.source == ProtocolSource::JsonRpc &&
                    command.src.empty() != command.dst.empty()) {
             operation = make_completed_control_operation(
                 {ControlStatus::InvalidArgument,
                  {{"error", "JSON-RPC src and dst must be provided together"}}});
+        } else if (expected_target && command.method == "devices.list") {
+            operation = reject(ControlStatus::InvalidArgument, "management method cannot target a device lease");
         } else if (command.method == "devices.list") {
             operation = make_completed_control_operation(
                 {ControlStatus::Ok, device_list_body(routes_.list_devices())});
@@ -236,19 +248,20 @@ ControlOperationPtr Broker::dispatch_async(
             // device_id (which may contain a serial number).
             const auto route = resolve_command_route(routes_, command);
             if (!route.target) {
-                operation = make_completed_control_operation(
-                    {route.failure_status, {{"error", route.failure_message}}});
+                operation = reject(route.failure_status, route.failure_message);
+            } else if (expected_target && (expected_target->adapter != route.target->adapter ||
+                                           expected_target->device_id != route.target->device_id)) {
+                operation = reject(ControlStatus::Unavailable, "device binding changed");
             } else {
                 const auto routed = make_adapter_request(command, *route.target);
                 selected = binding(route.target->adapter);
                 auto* adapter = selected.adapter;
-                if (adapter == nullptr || !selected.available) {
-                    operation = make_completed_control_operation(
-                        {ControlStatus::Unavailable,
-                         {{"error", "adapter unavailable"}}});
+                if (expected_target && std::chrono::steady_clock::now() >= *options.deadline) {
+                    operation = reject(ControlStatus::Unavailable, "deadline expired before adapter submission");
+                } else if (adapter == nullptr || !selected.available) {
+                    operation = reject(ControlStatus::Unavailable, "adapter unavailable");
                 } else if (!selected.allows(command.method)) {
-                    operation = make_completed_control_operation(
-                        {ControlStatus::NotSupported, {{"error", "method not registered for adapter"}}});
+                    operation = reject(ControlStatus::NotSupported, "method not registered for adapter");
                 } else if (!selected.restrict_methods && command.method == "firmware.update") {
                     if (!command.params.is_object() || !command.params.contains("file")
                         || !command.params.at("file").is_string()) {

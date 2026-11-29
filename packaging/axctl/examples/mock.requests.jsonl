@@ -1,0 +1,2 @@
+{"id":"read-info","target":"endpoint/mock-primary","method":"device.getInfo","params":{}}
+{"id":"read-status","target":"endpoint/mock-primary","method":"status.get","params":{}}

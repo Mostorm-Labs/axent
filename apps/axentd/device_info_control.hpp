@@ -16,7 +16,7 @@ class DeviceInfoControl {
 public:
     explicit DeviceInfoControl(AxentHost& host,
                                std::chrono::milliseconds lease_idle = std::chrono::seconds(30),
-                               std::string mode = "foreground");
+                               std::string mode = "foreground", bool allow_device_writes = false);
     ~DeviceInfoControl();
 
     bool start(const std::string& bind_host, std::uint16_t port);

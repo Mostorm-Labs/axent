@@ -42,7 +42,14 @@ public:
         control::ControlRoute route,
         control::EndpointControlHandler handler);
 
+    // Token identifies the originating transport connection, independently of
+    // caller-supplied source IDs or resumable protocol sessions.
+    using PeerControlHandler = std::function<ControlOperationPtr(std::uint64_t, const control::ControlRequest&)>;
+    control::RegistrationToken register_peer_endpoint_handler(control::ControlRoute route, PeerControlHandler handler);
+
     control::ControlStatus start(AxtpControlEndpointOptions options = {});
+    // Admit originless native WS peers and the IX loopback ws:// authority.
+    control::ControlStatus start_native_clients_only(AxtpControlEndpointOptions options);
     control::ControlStatus stop();
     bool running() const noexcept;
     std::uint16_t local_port() const noexcept;

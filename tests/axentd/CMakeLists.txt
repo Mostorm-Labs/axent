@@ -55,3 +55,12 @@ if(TARGET axent::axdp_usb)
         set_tests_properties(axentd_discovery_process PROPERTIES TIMEOUT 30)
     endif()
 endif()
+
+
+add_executable(axentd_generic_call_test generic_call_test.cpp)
+target_include_directories(axentd_generic_call_test PRIVATE "${PROJECT_SOURCE_DIR}/apps/axentd")
+target_link_libraries(axentd_generic_call_test PRIVATE axentd_device_info axent::libaxent ixwebsocket::ixwebsocket)
+axent_enable_warnings(axentd_generic_call_test)
+add_test(NAME axentd_generic_call_test COMMAND axentd_generic_call_test)
+add_test(NAME axentd_admission_test COMMAND axentd_generic_call_test --admission)
+set_tests_properties(axentd_generic_call_test axentd_admission_test PROPERTIES TIMEOUT 20)

@@ -35,9 +35,11 @@ using axtp::TransportProfile;
 
 class WebSocketTransport : public ITransport {
 public:
-    explicit WebSocketTransport(std::uint16_t port, const char* address = "127.0.0.1")
+    explicit WebSocketTransport(std::uint16_t port, const char* address = "127.0.0.1",
+                                bool reject_browser_origin = false)
         : _port(port)
-        , _address(address != nullptr ? address : "127.0.0.1") {}
+        , _address(address != nullptr ? address : "127.0.0.1")
+        , _rejectBrowserOrigin(reject_browser_origin) {}
 
     ~WebSocketTransport() override {
         close();
@@ -70,6 +72,10 @@ public:
                     return;
                 }
                 if (message->type == ix::WebSocketMessageType::Open) {
+                    if (_rejectBrowserOrigin && !nativeOrigin(message->openInfo.headers)) {
+                        webSocket.close(1008, "native client required");
+                        return;
+                    }
                     auto client = findClient(webSocket);
                     {
                         std::unique_lock<std::mutex> lock(_clientsMutex);
@@ -473,9 +479,22 @@ private:
         }
     }
 
+    bool nativeOrigin(const ix::WebSocketHttpHeaders& headers) const {
+        const auto origin = headers.find("Origin");
+        if (origin == headers.end()) return true;
+        const auto host = headers.find("Host");
+        if (host == headers.end() || origin->second != "ws://" + host->second) return false;
+        // IX native clients synthesize a ws:// authority. Page origins are
+        // http(s) or null. Restrict the exception to this loopback listener.
+        const auto suffix = ":" + std::to_string(_localPort);
+        return host->second == "127.0.0.1" + suffix || host->second == "localhost" + suffix ||
+               host->second == "[::1]" + suffix || host->second == "::1" + suffix;
+    }
+
     std::uint16_t _port = 0;
     std::uint16_t _localPort = 0;
     std::string _address;
+    bool _rejectBrowserOrigin;
     std::unique_ptr<ix::WebSocketServer> _server;
     IByteSink* _sink = nullptr;
     std::atomic<bool> _open{false};

@@ -1,11 +1,12 @@
 #pragma once
 
-#include "axent/core/adapter.hpp"
+#include "axent/core/adapter_registration.hpp"
 
 namespace axent {
 
 class MockAdapter final : public Adapter {
 public:
+    static AdapterMethod local_method(const std::string& name);
     AdapterMetadata metadata() const override;
     std::vector<Capability> capabilities() const override;
     std::vector<DeviceSnapshot> discover() override;

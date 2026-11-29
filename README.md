@@ -20,8 +20,8 @@ Architecture guardrails:
 
 ## Client, daemon and embedded host
 
-Axent has two entry points into the device runtime. The standalone client currently
-supports a synchronous, read-only `device.getInfo` call.
+Axent has two entry points into the device runtime. The standalone client discovers devices and method contracts, and multiplexes
+addressed calls on a single AXTP WebSocket connection.
 
 ```text
 Client path (NearSync integration planned)
@@ -40,7 +40,7 @@ Existing embedded path
 - **`axentd`** is the background process on the computer connected to the devices.
   It runs an `AxentHost` and owns the handles for its callers. It serves the
   existing management WebSocket API by default. Select `--control axtp-ws` to
-  serve AXTP device information on loopback instead.
+  serve the AXTP device-control profile on loopback.
 - **`axent::libaxent`** provides the device-side runtime. `AxentHost` manages devices,
   sessions and leases. Its `Broker` uses the route manager to select an adapter and
   dispatch a request. The adapter calls the underlying SDK.
@@ -83,6 +83,27 @@ placeholder. A matching HID descriptor identifies an AXDP candidate. Device
 calls require a registered SDK binding. Scanning does not acquire a device
 control session or extend an on-demand daemon's idle grace. A failed scan keeps
 the last successful inventory and logs the affected adapter and its recovery.
+
+### Discover methods and use a long-lived session
+
+```sh
+build/axctl devices --json
+build/axctl methods endpoint/mock-primary --json
+build/axctl describe status.get --target endpoint/mock-primary --json
+build/axctl call endpoint/mock-primary status.get --json
+build/axctl session --jsonl < packaging/axctl/examples/mock.requests.jsonl
+```
+
+The JSONL command keeps one connection open. Responses carry the input ID and
+can arrive out of order. The local daemon permits reads by default. Start it
+with `--allow-device-writes --control axtp-ws` to enable registered writes for
+native clients on its loopback endpoint. Inspect `callable`, `sideEffect` and the
+payload schemas before submission. The embedded Host retains its own policy.
+
+A standalone build can install both tools and their offline reference with
+`cmake --install build --component AxentControl --prefix <directory>`.
+The guide, pinned AXTP registries, release manifest and replayable mock session
+are under `share/axctl`. [CLI and wire guide](docs/dev/AXCTL_AGENT_GUIDE.md)
 
 ### Try the read-only client
 

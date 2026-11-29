@@ -73,8 +73,10 @@ AdapterRegistration builtin_registration(std::shared_ptr<Adapter> adapter)
                 });
                 if (found != standard.end()) {
                     registration.methods.push_back(*found);
-                    continue;
+                } else {
+                    registration.methods.push_back(MockAdapter::local_method(method.name));
                 }
+                continue;
             }
             registration.methods.push_back({method.name, {}, {}, {}, "adapter_result"});
         }
@@ -1362,6 +1364,7 @@ struct AxentHost::Impl {
     // One discovery round at a time, independent of the device dispatch gate.
     std::mutex scan_mutex;
     std::map<std::string, Module> modules;
+    std::vector<RegisteredAdapter> registered_adapters_locked() const;
     bool install(AdapterRegistration registration, bool legacy, bool poll, std::string& error);
     bool registered(const Module& module) const
     {
@@ -1386,7 +1389,7 @@ struct AxentHost::Impl {
     std::vector<ControlOperationPtr> take_control_operations_locked(
         const std::optional<std::string>& operation_key = std::nullopt);
     bool is_axtp_device_locked(const std::string& device_id) const;
-    bool has_lease_for_device_locked(const std::string& device_id) const;
+    bool has_lease_for_binding_locked(const std::string& adapter, const std::string& device_id);
 
     mutable std::mutex mutex;
     bool running = false;
@@ -1412,8 +1415,9 @@ struct AxentHost::Impl {
     // independent control handles are opened or closed on their device gates.
     std::shared_mutex dispatch_mutex;
     std::uint64_t lifecycle_generation = 0;
-    std::map<std::string, std::mutex> device_control_gates;
-    std::mutex endpoint_submission_mutex;
+    std::map<std::pair<std::string, std::string>, std::mutex> device_control_gates;
+    std::shared_mutex endpoint_submission_fence;
+    std::map<std::string, std::mutex> adapter_submission_gates;
 };
 
 AxentHost::Impl::ResetSubscriptions AxentHost::Impl::reset()
@@ -1451,6 +1455,7 @@ AxentHost::Impl::ResetSubscriptions AxentHost::Impl::reset()
     leases.clear();
     media_owner_session_by_device.clear();
     device_control_gates.clear();
+    adapter_submission_gates.clear();
     broker.reset();
     flow.reset();
     middleware.reset();
@@ -1514,6 +1519,11 @@ bool AxentHost::Impl::install(AdapterRegistration registration, bool legacy, boo
             error = "empty or duplicate adapter method name or protocol ID";
             return false;
         }
+    }
+    // A module can retain a mutable reference to its input metadata. Freeze
+    // the published schemas and grants together with the registration.
+    for (auto& method : registration.methods) {
+        if (method.contract) method.contract = std::make_shared<const AdapterMethodContract>(*method.contract);
     }
     auto source = std::make_shared<const AdapterRegistration>(std::move(registration));
     auto scan = scan_adapter(*source->adapter, metadata.name);
@@ -1654,11 +1664,12 @@ bool AxentHost::Impl::is_axtp_device_locked(const std::string& device_id) const
     return device.has_value() && device->adapter == "axtp";
 }
 
-bool AxentHost::Impl::has_lease_for_device_locked(const std::string& device_id) const
+bool AxentHost::Impl::has_lease_for_binding_locked(const std::string& adapter, const std::string& device_id)
 {
     for (const auto& entry : leases) {
         if (entry.second.device_id == device_id) {
-            return true;
+            const auto session = sessions.device().get(entry.first);
+            if (session && session->adapter == adapter) return true;
         }
     }
     return false;
@@ -1846,19 +1857,31 @@ bool AxentHost::register_adapter(AdapterRegistration registration, std::string& 
     return impl_->install(std::move(registration), false, true, error);
 }
 
-std::vector<RegisteredAdapter> AxentHost::registered_adapters() const
+std::vector<RegisteredAdapter> AxentHost::Impl::registered_adapters_locked() const
 {
-    std::lock_guard lock(impl_->mutex);
     std::vector<RegisteredAdapter> result;
-    if (impl_->running) {
-        for (const auto& [name, module] : impl_->modules) {
-            if (!impl_->registered(module)) continue;
+    if (running) {
+        for (const auto& [name, module] : modules) {
+            if (!registered(module)) continue;
             const auto& source = *module.registration;
             result.push_back({module.metadata, source.version, source.methods,
                               !module.scan_error.empty(), module.scan_error, source.binding_source});
         }
     }
     return result;
+}
+
+std::vector<RegisteredAdapter> AxentHost::registered_adapters() const
+{
+    std::lock_guard lock(impl_->mutex);
+    return impl_->registered_adapters_locked();
+}
+
+HostCatalogSnapshot AxentHost::catalog_snapshot() const
+{
+    std::lock_guard lock(impl_->mutex);
+    if (!impl_->running) return {};
+    return {impl_->devices->list(), impl_->registered_adapters_locked()};
 }
 
 std::vector<AdapterMethod> AxentHost::candidate_methods(const std::string& endpoint_id) const
@@ -1927,7 +1950,21 @@ void AxentHost::upsert_device(DeviceSnapshot snapshot)
     }
 }
 
+SessionLease AxentHost::acquire_control_session(const std::string& client_id, const std::string& adapter,
+                                               const std::string& device_id)
+{
+    if (adapter.empty()) {
+        return {false, "", device_id, client_id, false, "adapter is required", ControlStatus::InvalidArgument};
+    }
+    return acquire_session_impl({client_id, device_id, false}, adapter);
+}
+
 SessionLease AxentHost::acquire_session(const SessionAcquireRequest& request)
+{
+    return acquire_session_impl(request, {});
+}
+
+SessionLease AxentHost::acquire_session_impl(const SessionAcquireRequest& request, const std::string& adapter)
 {
     if (g_in_media_stream_sink_callback) {
         return {false,
@@ -1949,6 +1986,11 @@ SessionLease AxentHost::acquire_session(const SessionAcquireRequest& request)
     }
 
     std::mutex* device_gate = nullptr;
+    const auto requested_device = [&] {
+        return adapter.empty() ? impl_->devices->get(request.device_id)
+                               : impl_->devices->get(adapter, request.device_id);
+    };
+    std::string selected_adapter;
     AxtpAdapter* session_adapter = nullptr;
     AxtpAdapter* media_adapter = nullptr;
     {
@@ -1957,13 +1999,17 @@ SessionLease AxentHost::acquire_session(const SessionAcquireRequest& request)
             return {false, "", request.device_id, request.client_id, false, "host not running",
                     ControlStatus::Unavailable};
         }
-        const auto device = impl_->devices->get(request.device_id);
+        const auto device = requested_device();
         if (!device.has_value()) {
             return {false, "", request.device_id, request.client_id, false, "device not found",
                     ControlStatus::NotFound};
         }
+        selected_adapter = device->adapter;
+        if (!adapter.empty() && !device->connection.online) {
+            return {false, "", request.device_id, request.client_id, false, "device offline", ControlStatus::Unavailable};
+        }
         if (!request.media) {
-            device_gate = &impl_->device_control_gates[request.device_id];
+            device_gate = &impl_->device_control_gates[{selected_adapter, request.device_id}];
         }
         if (request.media
             && impl_->media_owner_session_by_device.find(request.device_id)
@@ -2005,10 +2051,16 @@ SessionLease AxentHost::acquire_session(const SessionAcquireRequest& request)
 
     SessionLease lease;
     {
-        std::lock_guard<std::mutex> lock(impl_->mutex);
-        const auto device = impl_->devices->get(request.device_id);
-        if (!device.has_value()) {
-            return {false, "", request.device_id, request.client_id, false, "device not found",
+        std::unique_lock<std::mutex> lock(impl_->mutex);
+        const auto device = requested_device();
+        if (!device || device->adapter != selected_adapter || (!adapter.empty() && !device->connection.online)) {
+            // Discovery can withdraw the binding while the physical open is in
+            // progress. This call owns the per-binding gate until reset ends.
+            const bool reset = session_adapter &&
+                               !impl_->has_lease_for_binding_locked(selected_adapter, request.device_id);
+            lock.unlock();
+            if (reset) session_adapter->reset_session_for_device(request.device_id);
+            return {false, "", request.device_id, request.client_id, false, "device binding disappeared during open",
                     ControlStatus::NotFound};
         }
         if (request.media
@@ -2044,8 +2096,9 @@ void AxentHost::release_session(const std::string& session_id, const std::string
     {
         std::lock_guard lock(impl_->mutex);
         const auto lease = impl_->lease_for_session_locked(session_id);
-        if (!lease) return;
-        if (!lease->media) device_gate = &impl_->device_control_gates[lease->device_id];
+        const auto session = impl_->sessions.device().get(session_id);
+        if (!lease || !session) return;
+        if (!lease->media) device_gate = &impl_->device_control_gates[{session->adapter, session->device_id}];
     }
     std::unique_lock<std::mutex> device_lock;
     if (device_gate) {
@@ -2069,12 +2122,14 @@ void AxentHost::release_session(const std::string& session_id, const std::string
     {
         std::lock_guard<std::mutex> lock(impl_->mutex);
         const auto lease = impl_->lease_for_session_locked(session_id);
+        const auto session = impl_->sessions.device().get(session_id);
+        const bool axtp_session = session && session->adapter == "axtp";
         if (lease.has_value() && lease->media) {
             const auto owner = impl_->media_owner_session_by_device.find(lease->device_id);
             if (owner != impl_->media_owner_session_by_device.end() && owner->second == session_id) {
                 impl_->media_owner_session_by_device.erase(owner);
             }
-            if (impl_->is_axtp_device_locked(lease->device_id)) {
+            if (axtp_session) {
                 media_adapter_to_unbind =
                     dynamic_cast<AxtpAdapter*>(impl_->axtp_adapter.get());
                 media_device_id = lease->device_id;
@@ -2096,9 +2151,7 @@ void AxentHost::release_session(const std::string& session_id, const std::string
         }
         impl_->leases.erase(session_id);
         released_lease = lease;
-        if (lease.has_value() &&
-            impl_->is_axtp_device_locked(lease->device_id) &&
-            !impl_->has_lease_for_device_locked(lease->device_id)) {
+        if (axtp_session && lease && !impl_->has_lease_for_binding_locked(session->adapter, session->device_id)) {
             reset_device_id = lease->device_id;
             reset_adapter = dynamic_cast<AxtpAdapter*>(impl_->axtp_adapter.get());
         }
@@ -2578,11 +2631,20 @@ ControlOperationPtr AxentHost::call_endpoint(
     EndpointControlRequest request,
     ControlCallOptions options)
 {
+    return call_endpoint(std::move(request), options, {});
+}
+
+ControlOperationPtr AxentHost::call_endpoint(EndpointControlRequest request, ControlCallOptions options,
+                                             const std::string& expected_session_id)
+{
+    auto reject = [&](ControlStatus status, const char* reason) {
+        nlohmann::json body{{"error", reason}};
+        if (!expected_session_id.empty()) body["delivery"] = "not_sent";
+        return make_completed_control_operation({status, std::move(body)});
+    };
     if (request.source_endpoint_id.empty() || request.destination_endpoint_id.empty() ||
         request.method.empty()) {
-        return make_completed_control_operation(
-            {ControlStatus::InvalidArgument,
-             {{"error", "endpoint source, destination, and method are required"}}});
+        return reject(ControlStatus::InvalidArgument, "endpoint source, destination, and method are required");
     }
     if (!options.deadline.has_value()) {
         const auto accepted_at = std::chrono::steady_clock::now();
@@ -2593,33 +2655,47 @@ ControlOperationPtr AxentHost::call_endpoint(
 
     std::shared_lock dispatch_lock(impl_->dispatch_mutex, std::defer_lock);
     if (!dispatch_lock.try_lock()) {
-        return make_completed_control_operation(
-            {ControlStatus::Busy,
-             {{"error", g_in_media_stream_sink_callback
-                            ? "host dispatch busy during media stream callback"
-                            : "host dispatch busy"}}});
+        return reject(ControlStatus::Busy, g_in_media_stream_sink_callback
+                      ? "host dispatch busy during media stream callback" : "host dispatch busy");
     }
 
     // Adapters need not accept simultaneous calls to their submission hook.
     // Keeping this short gate separate from physical opens/teardowns preserves
     // the original fail-fast submission contract without stalling other devices.
-    std::unique_lock submission_lock(impl_->endpoint_submission_mutex, std::try_to_lock);
-    if (!submission_lock.owns_lock()) {
-        return make_completed_control_operation({ControlStatus::Busy, {{"error", "host dispatch busy"}}});
+    // Legacy callers may have no preselected binding. Their original exclusive
+    // admission fence also protects them from concurrent scoped submissions.
+    std::unique_lock legacy_submission(impl_->endpoint_submission_fence, std::defer_lock);
+    std::shared_lock scoped_submission(impl_->endpoint_submission_fence, std::defer_lock);
+    if (expected_session_id.empty() ? !legacy_submission.try_lock() : !scoped_submission.try_lock()) {
+        return reject(ControlStatus::Busy, "host dispatch busy");
     }
+    std::unique_lock<std::mutex> provider_lock;
     std::unique_lock<std::mutex> device_lock;
+    std::optional<RouteTarget> expected_target;
     ControlCommand command;
     Broker* broker = nullptr;
     {
         std::lock_guard<std::mutex> lock(impl_->mutex);
         if (!impl_->broker) {
-            return make_completed_control_operation(
-                {ControlStatus::Unavailable, {{"error", "host not running"}}});
+            return reject(ControlStatus::Unavailable, "host not running");
         }
-        if (const auto route = impl_->routes->resolve_endpoint(request.destination_endpoint_id)) {
-            device_lock = std::unique_lock(impl_->device_control_gates[route->device_id], std::try_to_lock);
+        if (!expected_session_id.empty()) {
+            const auto session = impl_->sessions.device().get(expected_session_id);
+            if (!session || !impl_->lease_for_session_locked(expected_session_id)) {
+                return reject(ControlStatus::NotFound, "session not found");
+            }
+            expected_target = RouteTarget{session->adapter, session->device_id, request.destination_endpoint_id};
+        }
+        const auto gate_target = expected_target ? expected_target : impl_->routes->resolve_endpoint(request.destination_endpoint_id);
+        if (gate_target) {
+            if (expected_target) {
+                provider_lock = std::unique_lock(impl_->adapter_submission_gates[gate_target->adapter], std::try_to_lock);
+                if (!provider_lock.owns_lock()) return reject(ControlStatus::Busy, "adapter submission busy");
+            }
+            device_lock = std::unique_lock(
+                impl_->device_control_gates[{gate_target->adapter, gate_target->device_id}], std::try_to_lock);
             if (!device_lock.owns_lock()) {
-                return make_completed_control_operation({ControlStatus::Busy, {{"error", "device session busy"}}});
+                return reject(ControlStatus::Busy, "device session busy");
             }
         }
         broker = impl_->broker.get();
@@ -2632,10 +2708,11 @@ ControlOperationPtr AxentHost::call_endpoint(
         command.params = std::move(request.params);
     }
 
-    auto operation = broker->dispatch_async(command, options);
+    auto operation = broker->dispatch_async(command, options, expected_target);
     {
         std::lock_guard<std::mutex> lock(impl_->mutex);
-        auto& operations = impl_->control_operations[endpoint_operation_key(command.dst)];
+        const auto key = expected_target ? session_operation_key(expected_session_id) : endpoint_operation_key(command.dst);
+        auto& operations = impl_->control_operations[key];
         operations.erase(
             std::remove_if(
                 operations.begin(),

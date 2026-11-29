@@ -25,14 +25,14 @@ docs/dev/                    随版本发布的 CLI 手册与 JSONL schema 源�
 
 | 构建目标 | 允许的依赖与职责 |
 | --- | --- |
-| `axctl` | 私有链接 `axent::client`。目前支持 `info` 的 JSON 输出，JSONL 管道计划在后续阶段交付。 |
+| `axctl` | 私有链接 `axent::client`。提供设备与方法目录、单次调用和单连接 JSONL 管道。 |
 | `axent::client` | 可单独构建并供 NearSync 链接。客户端头文件只暴露调用契约，AXTP runtime、出站 WS 都是私有依赖。`connect_local` 负责本地发现与按需启动，`connect` 只连接明确指定的地址。 |
 | `axentd` | 作为宿主向下依赖 `axent::libaxent`，保留现有管理 WS。新增 AXTP 模式组合已有 `axent::axtp_control_endpoint` 和选定的适配器。daemon 专属的空闲回收策略、服务状态与参数留在应用目录。 |
 | `axent::libaxent` | 继续提供 NearCast 进程内 Host。库的源码列表、公开头文件、传递链接与启动路径独立于两个应用及客户端库。 |
 
 **已有代码的归属。** `src/cli/options.cpp` 已经编进 libaxent，因此新 CLI 或 daemon 的专属选项写在各自的应用目录。`src/cli/main.cpp`、`src/cli/axtpctl_main.cpp`、`src/tooling/` 继续承载已有命令。同一协议的每项设备方法只在对应的适配器实现一次，daemon 和嵌入式 Host 按需装配同一实现。现有 AXDP/TEA 骨架若需保留，则保持不可用状态或委托给该实现。每个 Host 对同一个协议绑定只注册一个可执行后端。设备路由与进程内租约复用 libaxent 的逻辑，daemon 仅增加进程寿命和热会话保留策略。确需扩展通用的 Host 或 Adapter 契约时，单独说明嵌入式需求及兼容性，并在该变更中验证现有调用方。
 
-**CMake 与发布。** 各模块在自己的 `CMakeLists.txt` 中列举源码和依赖，根构建通过 `add_subdirectory` 选择模块。`AXENT_BUILD_AXCTL` 在具备 WebSocket 依赖的独立构建中默认开启，作为子项目时默认关闭。NearSync 可使用 `AXENT_BUILD_CLIENT=ON` 单独选择客户端库。既有 `axentd` 和 `axtpctl` 沿用各自的构建条件，NearCast 的脚本工具包继续按原目标取 `axtpctl` 产物。工具发行包的手册、schema 和平台服务模板在后续发布阶段组装。
+**CMake 与发布。** 各模块在自己的 `CMakeLists.txt` 中列举源码和依赖，根构建通过 `add_subdirectory` 选择模块。`AXENT_BUILD_AXCTL` 在具备 WebSocket 依赖的独立构建中默认开启，作为子项目时默认关闭。NearSync 可使用 `AXENT_BUILD_CLIENT=ON` 单独选择客户端库。既有 `axentd` 和 `axtpctl` 沿用各自的构建条件，NearCast 的脚本工具包继续按原目标取 `axtpctl` 产物。独立构建可安装 `AxentControl` 组件，随包提供调用手册、schema、固定协议注册表与 mock 回放样例。平台服务模板由部署者按系统单独配置。
 
 ## 上位机部署与调用路径
 
@@ -152,7 +152,7 @@ axentd 装配已启用的适配器，取得版本化的方法描述与调用入�
 
 “设备不支持”使用已有 AXTP 响应码 `0x0003`，CLI 机器码为 `not_supported`。它描述本次对外结果。AXDP 写入已下发但没有确认时，客户端应保留“是否已生效未知”，禁止自动重发或换协议再写。一次无回包不能作为永久删除方法的依据。示例：读取提示音量时，适配器调用 `getPromptToneVolume()`，收到 `onGetPromptToneVolume(0)` 即成功返回零；SDK 报错或回调超时均返回 `not_supported`。[AXDP SDK 接口](../../../third_party/axdp/include/axdp_api.h)
 
-**D0 实现入口。** 独立模块以 `AdapterRegistration` 提供适配器实例、版本和方法描述。运行中的 `AxentHost::register_adapter()` 接受注册并触发首扫。宿主可用 `registered_adapters()` 检查已安装模块和 `binding_source`（例如 `usb_vid_pid_catalog`），用 `candidate_methods(endpoint)` 读取当前绑定的候选，设备真实响应决定调用结果。AXTP 描述中的参数和结果 schema 名引用固定版本的 registry。AXDP 生产工厂当前提供 USB 发现；带 SDK 操作的测试后端用于验证返回语义，真实 SDK 操作留在 E。随后阶段 D 会将设备与方法查询通过 AXTP 发布给客户端。[公共注册契约](../../../include/axent/core/adapter_registration.hpp) · [Host 接口](../../../include/axent/host/axent_host.hpp) · [AXDP 模块](../../../adapters/axdp)
+**D0 实现入口。** 独立模块以 `AdapterRegistration` 提供适配器实例、版本和方法描述。运行中的 `AxentHost::register_adapter()` 接受注册并触发首扫。宿主可用 `registered_adapters()` 检查已安装模块和 `binding_source`（例如 `usb_vid_pid_catalog`），用 `candidate_methods(endpoint)` 读取当前绑定的候选，设备真实响应决定调用结果。AXTP 描述中的参数和结果 schema 名引用固定版本的 registry。AXDP 生产工厂当前提供 USB 发现；带 SDK 操作的测试后端用于验证返回语义，真实 SDK 操作留在 E。阶段 D 已通过 AXTP 将设备与方法查询发布给客户端。线上方法、权限和调用报告示例见[上位机调用手册](../../dev/AXCTL_AGENT_GUIDE.md)。[公共注册契约](../../../include/axent/core/adapter_registration.hpp) · [Host 接口](../../../include/axent/host/axent_host.hpp) · [AXDP 模块](../../../adapters/axdp)
 
 ## 面向 Codex 的交付
 

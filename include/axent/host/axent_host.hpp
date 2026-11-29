@@ -51,6 +51,11 @@ struct SessionLease {
     ControlStatus status = ControlStatus::Ok;
 };
 
+struct HostCatalogSnapshot {
+    std::vector<DeviceSnapshot> devices;
+    std::vector<RegisteredAdapter> adapters;
+};
+
 struct EndpointControlRequest {
     std::string source_endpoint_id;
     std::string destination_endpoint_id;
@@ -93,6 +98,8 @@ public:
     // stop/restart. A failed first scan is recorded and may be retried by refresh.
     bool register_adapter(AdapterRegistration registration, std::string& error);
     std::vector<RegisteredAdapter> registered_adapters() const;
+    // Device bindings and their method contracts from one discovery snapshot.
+    HostCatalogSnapshot catalog_snapshot() const;
     std::vector<AdapterMethod> candidate_methods(const std::string& endpoint_id) const;
     std::map<std::string, std::string> discovery_errors() const;
     std::vector<DeviceSnapshot> discover_devices() const;
@@ -103,6 +110,9 @@ public:
     TransportDiagnostics transport_diagnostics(const std::string& device_id) const;
     void upsert_device(DeviceSnapshot snapshot);
     SessionLease acquire_session(const SessionAcquireRequest& request);
+    // Acquire the selected provider's lease for an addressed call_endpoint().
+    SessionLease acquire_control_session(const std::string& client_id, const std::string& adapter,
+                                         const std::string& device_id);
     void release_session(const std::string& session_id, const std::string& reason);
     firmware::MaintenanceLeaseProvider& maintenance_lease_provider();
 
@@ -138,6 +148,9 @@ public:
     ControlOperationPtr call_endpoint(
         EndpointControlRequest request,
         ControlCallOptions options = {});
+    // Pin an addressed operation to the physical binding held by this lease.
+    ControlOperationPtr call_endpoint(EndpointControlRequest request, ControlCallOptions options,
+                                      const std::string& expected_session_id);
 
     input::StreamOpenResult open_input_stream(
         const std::string& session_id,
@@ -166,6 +179,7 @@ public:
     Broker& broker();
 
 private:
+    SessionLease acquire_session_impl(const SessionAcquireRequest& request, const std::string& adapter);
     bool reserve_maintenance(const std::string& device_id,
                              std::string& reason,
                              std::function<void()>& release);
