@@ -69,6 +69,21 @@ struct CapturingPayloadSink : axtp::IPayloadSink {
     }
 };
 
+struct CapturingJsonMessage : axtp::IMessageSink {
+    nlohmann::json body;
+
+    void onMessage(axtp::Message message) override
+    {
+        if (message.payloadType == axtp::PayloadType::Rpc && message.body.size() > 1 &&
+            message.body.front() == static_cast<axtp::Byte>(axtp::RpcEncoding::Json)) {
+            body = nlohmann::json::parse(message.body.begin() + 1, message.body.end());
+        }
+    }
+};
+
+constexpr auto tailInfoResult =
+    R"({"state":{"target":"tail","children":[{"childId":"tail","firmwareVersion":"V1.0.0.R.261209","model":"tailg2","online":true,"type":"tail","usbHostOs":"windows"}]}})";
+
 axtp::Bytes encode_control(axtp::ControlPayload payload)
 {
     CapturingByteWriter writer;
@@ -226,6 +241,31 @@ public:
         }
 
         for (const auto& rpc : payload_sink.rpcs) {
+            if (rpc.meta.jsonMethodOrEventName == "device.getChildInfo" &&
+                (rpc.op == axtp::RpcOp::Request || rpc.meta.localGeneratedResponse)) {
+                // Read the request from the wire even when the pinned decoder
+                // classifies the method as unknown.
+                CapturingJsonMessage json;
+                axtp::MessageReassembler reassembler(json);
+                axtp::FrameDecoder decoder(reassembler);
+                decoder.onBytes(data, size);
+                const auto& request = json.body.at("d");
+                require(json.body.at("sid") == "axent-session-1" &&
+                            request.at("method") == "device.getChildInfo" &&
+                            request.at("params") == nlohmann::json{{"target", "tail"}},
+                        "child info must be queried by name on the active session");
+                axtp::RpcPayload reply;
+                reply.encoding = axtp::RpcEncoding::Json;
+                reply.op = axtp::RpcOp::RequestResponse;
+                reply.requestId = rpc.requestId;
+                reply.methodOrEventId = rpc.methodOrEventId;
+                reply.meta.sourceProtocol = axtp::SourceProtocol::JsonRpc;
+                reply.meta.jsonSid = rpc.meta.jsonSid;
+                const std::string_view body(tailInfoResult);
+                reply.body.assign(body.begin(), body.end());
+                inject(encode_rpc(std::move(reply)));
+                continue;
+            }
             if (rpc.op == axtp::RpcOp::Identify) {
                 saw_identify = true;
                 inject(encode_rpc(axtp::JsonRpcEncoder::makeIdentified("axent-session-1")));
@@ -823,6 +863,12 @@ int main()
         require(nlohmann::json::parse(local_wire.body) ==
                     nlohmann::json{{"detail", "business"}},
                 "LocalProjection params must contain business data only");
+
+        const auto child = local_adapter->call_async(
+            local_request.device_id, "device.getChildInfo", {{"target", "tail"}})->wait();
+        require(child.status == axent::ControlStatus::Ok &&
+                    child.body == nlohmann::json::parse(tailInfoResult),
+                "the named child query must return the firmware's result object");
     }
 
     {

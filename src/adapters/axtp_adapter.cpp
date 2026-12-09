@@ -1920,9 +1920,25 @@ void AxtpAdapter::process_next_control_call(const std::string& device_id)
             call_options.endpoint.dst = request->destination_endpoint_id;
         }
     }
-    const auto body = runtime_->client->callJson(
-        request->method, request->params, call_options);
-    const auto last_error = runtime_->client->lastError();
+    std::string body;
+    axtp::sdk::SdkError last_error;
+    if (request->method == "device.getChildInfo" &&
+        !runtime_->client->registry().findMethodId(request->method)) {
+        // Some devices serve this named query before the runtime catalog
+        // includes it. Use the registered method once it becomes available.
+        axtp::RpcPayload payload;
+        payload.encoding = axtp::RpcEncoding::Json;
+        payload.meta.sourceProtocol = axtp::SourceProtocol::JsonRpc;
+        payload.meta.jsonMethodOrEventName = request->method;
+        payload.meta.endpoint = call_options.endpoint;
+        payload.body.assign(request->params.begin(), request->params.end());
+        const auto reply = runtime_->client->callRaw(std::move(payload), call_options);
+        body.assign(reply.body.begin(), reply.body.end());
+        last_error.code = reply.statusCode;
+    } else {
+        body = runtime_->client->callJson(request->method, request->params, call_options);
+        last_error = runtime_->client->lastError();
+    }
     // A callRaw progress callback deliberately performs no recursive client
     // work. Source lifecycle reconciliation runs after the outer call returns.
     process_pending_media_source_state_events(device_id);
